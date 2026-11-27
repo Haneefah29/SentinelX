@@ -1,0 +1,51 @@
+"""Shared test fixtures.
+
+Every test gets brand-new safety services and its own temporary audit log,
+so tests are independent and never write to the real `traces/` folder.
+Nothing here makes network requests.
+"""
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.api.main import create_app
+from src.api.services import build_services
+from src.config import Settings
+from src.security.limits import RequestBudget
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(
+        audit_log_path=str(tmp_path / "audit.jsonl"),
+        allowed_target_hosts="localhost,127.0.0.1",
+        allowed_target_ports="3000",
+        max_redirects=3,
+    )
+
+
+@pytest.fixture
+def services(settings):
+    return build_services(settings)
+
+
+@pytest.fixture
+def client(settings):
+    # base_url sets the Host header. TestClient's default ("testserver") is
+    # rejected by the Host allowlist, which is exactly what we want.
+    return TestClient(create_app(settings), base_url="http://localhost:8000")
+
+
+@pytest.fixture
+def local_target(services):
+    """A registered target: http://localhost:3000/ with default methods."""
+    return services.targets.register(
+        name="Local Juice Shop",
+        base_url="http://localhost:3000/",
+        authorisation_confirmed=True,
+    )
+
+
+@pytest.fixture
+def budget():
+    return RequestBudget(max_requests=100)

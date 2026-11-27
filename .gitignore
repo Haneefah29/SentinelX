@@ -25,5 +25,6 @@ frontend/dist/
 .DS_Store
 Thumbs.db
 
-# Logs
+# Logs and runtime audit trails (curated demo traces can be added explicitly)
 *.log
+traces/*.jsonl
