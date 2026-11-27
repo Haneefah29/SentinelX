@@ -49,3 +49,51 @@ def local_target(services):
 @pytest.fixture
 def budget():
     return RequestBudget(max_requests=100)
+
+
+# ---------------------------------------------------------------- HTTP client
+
+
+@pytest.fixture
+def local_server():
+    """A real HTTP server on 127.0.0.1 (random port). Never reachable remotely."""
+    from tests.http_support import LocalTestServer
+
+    server = LocalTestServer()
+    yield server
+    server.close()
+
+
+@pytest.fixture
+def make_env(tmp_path, local_server):
+    """Factory: build fresh services + a target pointing at the local server.
+
+    Limits default to small values so tests run fast; override per test,
+    e.g. make_env(max_concurrent_requests=1, methods=["GET", "POST"]).
+    """
+    from tests.http_support import free_port
+
+    def factory(*, methods=None, extra_ports=(), base_path="/", **overrides):
+        values = dict(
+            audit_log_path=str(tmp_path / "audit.jsonl"),
+            allowed_target_hosts="localhost,127.0.0.1,rebind.test",
+            allowed_target_ports=",".join(str(p) for p in (local_server.port, *extra_ports)),
+            request_timeout_seconds=5,
+            max_concurrent_requests=2,
+            max_response_bytes=4096,
+            max_redirects=3,
+            max_retries=1,
+            max_requests_per_assessment=50,
+        )
+        values.update(overrides)
+        services = build_services(Settings(**values))
+        target = services.targets.register(
+            name="local test server",
+            base_url=f"http://localhost:{local_server.port}{base_path}",
+            authorisation_confirmed=True,
+            allowed_methods=methods,
+        )
+        return services, target
+
+    factory.free_port = free_port
+    return factory

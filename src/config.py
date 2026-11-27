@@ -42,6 +42,13 @@ class Settings(BaseSettings):
     allowed_target_hosts: str = "localhost,127.0.0.1"
     allowed_target_ports: str = "3000"
 
+    # --- Destination IP allowlist (checked AFTER DNS resolution) --------
+    # Comma-separated networks in CIDR form. The HTTP client only ever opens
+    # a connection to an IP address inside one of these. Even if an allowed
+    # hostname starts resolving somewhere else (DNS rebinding), the
+    # connection is refused. Default: loopback only.
+    allowed_destination_networks: str = "127.0.0.0/8,::1/128"
+
     # --- Audit trail ---------------------------------------------------
     audit_log_path: str = "traces/audit.jsonl"
 
@@ -59,6 +66,9 @@ class Settings(BaseSettings):
     def target_host_allowlist(self) -> list[str]:
         """Split the comma-separated host list (normalised later)."""
         return [h.strip() for h in self.allowed_target_hosts.split(",") if h.strip()]
+
+    def destination_network_allowlist(self) -> list[str]:
+        return [n.strip() for n in self.allowed_destination_networks.split(",") if n.strip()]
 
     def target_port_allowlist(self) -> frozenset[int]:
         ports = set()

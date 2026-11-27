@@ -4,7 +4,7 @@
 
 SentinelX is an AI-powered web application security assessment agent, built for the Agentware 2026 hackathon. It is designed to discover, test, independently verify and report potential vulnerabilities in **explicitly authorised** web applications, with every action gated by deterministic safety policy.
 
-> **Status:** Milestone 2 — target scope and safety foundation. Targets can be registered and every proposed action can be checked against policy, but SentinelX does **not** send any requests to targets yet.
+> **Status:** Milestone 3 — controlled HTTP client. SentinelX has a single, policy-gated network path (`SafeHttpClient`), but nothing calls it yet: there is no reconnaissance or testing, and no API endpoint sends requests to targets.
 
 ## Architecture (current)
 
@@ -16,6 +16,15 @@ frontend/ (React + Vite, :5173)  --/api/*-->  src/api (FastAPI, :8000)
                            |- method / URL syntax / scope (scheme, exact host, port, path)
                            |- request budget, redirect limit
                            '- decision -> src/monitoring/audit.py (fail closed)
+                                   |
+                                   v  only approved, non-dry-run decisions
+                         src/tools/http/client.py  SafeHttpClient (the ONLY network path)
+                           |- kill-switch registration before sending
+                           |- sends decision.url only; own redirect counter + budget
+                           |- overall deadline, size cap, concurrency, retries
+                           '- src/tools/http/backend.py  DNS pinning:
+                                resolve once -> validate every IP (security/destination.py)
+                                -> connect to that IP literal (Host/SNI keep the hostname)
 ```
 
 The Vite dev server proxies `/api` requests to the backend, so the browser only talks to one origin.
@@ -30,6 +39,9 @@ The Vite dev server proxies `/api` requests to the backend, so the browser only 
 - **Always blocked:** `0.0.0.0`, `::`, link-local (incl. `169.254.169.254`), multicast, reserved.
 - **Redirects** are resolved and re-checked like any other URL, with a redirect limit.
 - **Kill switch** denies every decision, cancels registered pending work, refuses new work, and stays on until an audited reset.
+- **Controlled HTTP client** (`SafeHttpClient`): every request is authorised by the policy engine and only the canonical approved URL is sent. DNS answers are validated against `SENTINELX_ALLOWED_DESTINATION_NETWORKS` (default loopback only) and the socket connects to the validated IP itself, so DNS rebinding cannot redirect it. Proxies from environment variables are ignored. Each request has an overall deadline, a response-size cap, a concurrency limit, connect-only retries for GET/HEAD (re-authorised each time), and a per-client request budget. Compressed responses are refused. Redirects are followed manually with the client's own counter; 307/308 redirects of a POST are refused so a request body is never re-sent elsewhere. TLS certificate and hostname verification are always on and cannot be disabled by argument, setting or environment variable.
+- **Only registered targets can be used:** the policy engine accepts only the exact `Target` object stored by an audited registration; hand-built or modified copies are refused (`target_not_registered`). If a registration cannot be audited, nothing is stored and the API answers `503 audit_unavailable`.
+- **Audit failures halt everything:** if any audit write fails, the result is `audit_unavailable`, that client refuses all further requests, and the kill switch is activated. A kill-switch activation that cannot be audited still takes effect, is reported in `/api/safety/status` (`unaudited_events`), and is written into the log by the next (audited) reset.
 - **Audit trail** in `traces/audit.jsonl` (JSON Lines), with secrets redacted (sensitive field names, URL credentials, and query/fragment parameters such as `token`, `api_key`, `password`, `secret`). If the audit log cannot be written, actions are denied.
 
 ### Safety API
@@ -107,8 +119,12 @@ src/
   security/policy.py        Central policy engine (every action passes here)
   security/kill_switch.py   Emergency stop
   security/limits.py        Request limits and per-assessment budget
+  security/destination.py   Destination IP policy (post-DNS checks)
   monitoring/audit.py       Append-only audit log with redaction
-tests/                      pytest suite (no network access)
+  tools/http/client.py      SafeHttpClient: the only permitted network path
+  tools/http/backend.py     DNS-pinning network backend and transport
+tests/                      pytest suite (local-only: 127.0.0.1 test servers, fake DNS)
+  http_support.py           Local test server, fake resolver, loopback-only spy backend
 frontend/
   vite.config.js   Dev server + /api proxy
   src/App.jsx      Dashboard shell and backend status check
@@ -117,8 +133,10 @@ frontend/
 
 ## Known limitations
 
-- No requests are sent to targets yet: no reconnaissance, AI reasoning, testing, verification or reporting.
+- Nothing uses the HTTP client yet: no reconnaissance, AI reasoning, testing, verification or reporting.
 - Registered targets are kept in memory and are lost when the backend restarts.
-- Timeout, concurrency, response-size and retry limits are configured but will be enforced by the HTTP client in Milestone 3. DNS resolution checks (rebinding protection) also arrive with that client.
+- The DNS-pinning transport replaces a private attribute of httpx's transport (`_pool`); httpx and httpcore are pinned and tests verify the wiring. Upgrading them requires re-running the DNS tests.
+- Compressed (gzip/br) responses are refused rather than decoded.
+- Concurrency and budget limits apply per `SafeHttpClient` instance, so creating several clients would multiply them. The orchestrator milestone must add the `NetworkGate`/assessment-session design in [docs/orchestrator-requirements.md](docs/orchestrator-requirements.md) before anything calls the client.
 - The safety API has no authentication; it is intended for local use only.
 - Both servers bind to `127.0.0.1` and are intended for local use only.

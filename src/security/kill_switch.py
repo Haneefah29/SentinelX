@@ -34,6 +34,8 @@ class KillSwitch:
         self._next_id = 0
         self.reason: str | None = None
         self.activated_at: datetime | None = None
+        # Activations whose audit write failed (see activate()).
+        self._unaudited: list[dict] = []
 
     @property
     def is_active(self) -> bool:
@@ -90,26 +92,54 @@ class KillSwitch:
             "cancelled": cancelled,
             "cancel_failures": failed,
         }
-        # Auditing is best effort here: a logging failure must never prevent
-        # the stop itself, which has already taken effect above.
+        # The stop has ALREADY taken effect above; a logging failure must
+        # never undo or delay it. But the failure is not hidden either: it is
+        # returned to the caller, kept in memory, shown by status(), and
+        # written into the audit log by the next successful reset.
         try:
             self._audit.record("kill_switch_activated", reason=reason, actor=actor, **result)
-        except Exception:
-            pass
+            result["audit_recorded"] = True
+        except Exception as exc:
+            result["audit_recorded"] = False
+            result["audit_error"] = repr(exc)
+            with self._lock:
+                self._unaudited.append(
+                    {
+                        "event": "kill_switch_activated",
+                        "reason": reason,
+                        "actor": actor,
+                        "at": datetime.now(timezone.utc).isoformat(),
+                        "error": repr(exc),
+                    }
+                )
+                del self._unaudited[:-50]  # keep the most recent 50
         return result
 
     def reset(self, reason: str, actor: str = "operator") -> None:
-        """Deliberately re-allow actions. Always audited first."""
-        self._audit.record("kill_switch_reset", reason=reason, actor=actor)
+        """Deliberately re-allow actions. Always audited first.
+
+        If the audit log is still broken this raises and the switch stays
+        active. Activations that could not be audited earlier are written
+        into this reset event, so the trail ends up complete.
+        """
+        with self._lock:
+            unaudited = list(self._unaudited)
+        self._audit.record(
+            "kill_switch_reset", reason=reason, actor=actor, previously_unaudited=unaudited
+        )
         with self._lock:
             self._active.clear()
             self.reason = None
             self.activated_at = None
+            self._unaudited.clear()
 
     def status(self) -> dict:
+        with self._lock:
+            unaudited = list(self._unaudited)
         return {
             "active": self.is_active,
             "reason": self.reason,
             "activated_at": self.activated_at.isoformat() if self.activated_at else None,
             "pending_work": self.pending_count,
+            "unaudited_events": unaudited,
         }

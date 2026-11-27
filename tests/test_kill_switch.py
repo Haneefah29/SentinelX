@@ -77,6 +77,31 @@ def test_activate_twice_is_safe_and_keeps_first_reason(services):
     assert services.kill_switch.reason == "first"
 
 
+def test_unaudited_activation_is_exposed_not_hidden(services, monkeypatch):
+    from src.monitoring.audit import AuditError
+
+    real = services.audit.record
+
+    def broken(event_type, **details):
+        raise AuditError("disk full")
+
+    monkeypatch.setattr(services.audit, "record", broken)
+    result = services.kill_switch.activate("stop while audit is down")
+
+    assert services.kill_switch.is_active  # the stop itself never depends on the log
+    assert result["audit_recorded"] is False and "disk full" in result["audit_error"]
+    status = services.kill_switch.status()
+    assert status["unaudited_events"][0]["reason"] == "stop while audit is down"
+
+    # Once the log works again, the reset writes the missed activation into it.
+    monkeypatch.setattr(services.audit, "record", real)
+    services.kill_switch.reset("audit restored")
+    reset_event = services.audit.recent(1)[0]
+    assert reset_event["event_type"] == "kill_switch_reset"
+    assert reset_event["details"]["previously_unaudited"][0]["reason"] == "stop while audit is down"
+    assert services.kill_switch.status()["unaudited_events"] == []
+
+
 def test_reset_is_explicit_and_audited(services):
     services.kill_switch.activate("stop")
     services.kill_switch.reset("investigated, resuming")

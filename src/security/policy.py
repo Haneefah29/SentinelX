@@ -12,9 +12,12 @@ Public entry points (all audited):
 
 Order of checks inside `_evaluate` (first failure wins):
     1. Kill switch           -> nothing runs once stopped
-    2. HTTP method           -> must be allowed for this target
-    3. URL syntax            -> must parse cleanly (see url_validation.py)
-    4. Scope                 -> scheme, exact host, port, path prefix
+    2. Registered target     -> the exact Target object the registry stored
+                                (its registration was audited); hand-built or
+                                modified copies are refused
+    3. HTTP method           -> must be allowed for this target
+    4. URL syntax            -> must parse cleanly (see url_validation.py)
+    5. Scope                 -> scheme, exact host, port, path prefix
 Then the budget (for real requests) and the audit log. If the audit write
 fails, the action is denied ("fail closed"): we never act without a record.
 """
@@ -25,7 +28,7 @@ from urllib.parse import urljoin
 from src.monitoring.audit import AuditError, AuditLog
 from src.security.kill_switch import KillSwitch
 from src.security.limits import RequestBudget, RequestLimits
-from src.security.targets import Target
+from src.security.targets import Target, TargetRegistry
 from src.security.url_validation import UrlValidationError, parse_url, path_within_prefix
 
 
@@ -49,10 +52,17 @@ def _normalise_method(method: object) -> str:
 
 
 class PolicyEngine:
-    def __init__(self, kill_switch: KillSwitch, audit: AuditLog, limits: RequestLimits):
+    def __init__(
+        self,
+        kill_switch: KillSwitch,
+        audit: AuditLog,
+        limits: RequestLimits,
+        registry: TargetRegistry,
+    ):
         self._kill_switch = kill_switch
         self._audit = audit
         self.limits = limits
+        self._registry = registry
 
     # -- private evaluation (no budget, no audit) ---------------------------
     # Deliberately private: callers must use one of the audited public
@@ -63,6 +73,14 @@ class PolicyEngine:
 
         if self._kill_switch.is_active:
             return deny("kill_switch_active", "The kill switch is active; all actions are blocked.")
+
+        # The scope below comes from the Target object itself, so the object
+        # must be the one the registry stored after an audited registration.
+        if not isinstance(target, Target) or not self._registry.is_registered(target):
+            return deny(
+                "target_not_registered",
+                "Target is not a registered target (or was modified after registration).",
+            )
 
         if method not in target.allowed_methods:
             return deny(
@@ -183,11 +201,16 @@ class PolicyEngine:
             self._audit.record(
                 "policy_decision",
                 action=action,
-                target_id=target.id,
+                target_id=getattr(target, "id", None),  # tolerate non-Target input
                 requested_url=requested_url if isinstance(requested_url, str) else repr(requested_url),
                 **decision.to_dict(),
             )
         except AuditError as exc:
+            # Without a working audit trail nothing may continue: deny this
+            # action AND stop everything else via the kill switch.
+            self._kill_switch.activate(
+                f"Audit log unavailable: {exc}", actor="system:audit-failure"
+            )
             return PolicyDecision(
                 False,
                 "audit_unavailable",

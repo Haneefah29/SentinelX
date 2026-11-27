@@ -263,15 +263,19 @@ def test_decisions_are_audited_with_credentials_redacted(services, local_target,
     assert "hunter2" not in json.dumps(lines)
 
 
-def test_fail_closed_when_audit_cannot_be_written(tmp_path, local_target, budget):
+def test_fail_closed_when_audit_cannot_be_written(tmp_path, services, local_target, budget):
     # Point the audit log at a DIRECTORY so writing fails.
     broken_audit = AuditLog(tmp_path)
-    policy = PolicyEngine(KillSwitch(broken_audit), broken_audit, _limits())
+    policy = PolicyEngine(KillSwitch(broken_audit), broken_audit, _limits(), services.targets)
 
+    kill_switch = policy._kill_switch
     decision = policy.authorise_request(local_target, "GET", f"{BASE}/", budget)
 
     assert not decision.allowed
     assert decision.code == "audit_unavailable"
+    # An unrecordable decision also stops everything else.
+    assert kill_switch.is_active
+    assert "Audit log unavailable" in kill_switch.reason
 
 
 def _limits():

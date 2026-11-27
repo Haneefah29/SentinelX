@@ -18,7 +18,8 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-from src.monitoring.audit import AuditLog
+from src.monitoring.audit import AuditError, AuditLog
+from src.security.kill_switch import KillSwitch
 from src.security.url_validation import (
     UrlValidationError,
     normalise_host,
@@ -84,12 +85,19 @@ def is_always_blocked(host: str) -> bool:
 
 
 class TargetRegistry:
-    def __init__(self, allowed_hosts: list[str], allowed_ports: frozenset[int], audit: AuditLog):
+    def __init__(
+        self,
+        allowed_hosts: list[str],
+        allowed_ports: frozenset[int],
+        audit: AuditLog,
+        kill_switch: KillSwitch,
+    ):
         # Normalise the operator allowlist with the same rules as URLs, so
         # comparisons are exact and a bad config entry fails at startup.
         self._operator_hosts = frozenset(normalise_host(h) for h in allowed_hosts)
         self._operator_ports = allowed_ports
         self._audit = audit
+        self._kill_switch = kill_switch
         self._targets: dict[str, Target] = {}
         self._lock = threading.Lock()
 
@@ -120,7 +128,7 @@ class TargetRegistry:
                 name, base_url, authorisation_confirmed, additional_hosts, allowed_methods
             )
         except TargetRegistrationError as exc:
-            self._audit.record(
+            self._record_or_halt(
                 "target_registration_rejected",
                 code=exc.code,
                 reason=exc.message,
@@ -128,11 +136,33 @@ class TargetRegistry:
             )
             raise
 
-        # Audit BEFORE the target becomes usable: no unrecorded targets.
-        self._audit.record("target_registered", target=target.to_dict())
+        # Audit BEFORE the target becomes usable: if this write fails the
+        # target is never stored and never returned, so nothing can use it.
+        self._record_or_halt("target_registered", target=target.to_dict())
         with self._lock:
             self._targets[target.id] = target
         return target
+
+    def _record_or_halt(self, event_type: str, **details) -> None:
+        """Audit, or stop everything: same rule as the rest of SentinelX."""
+        try:
+            self._audit.record(event_type, **details)
+        except AuditError as exc:
+            self._kill_switch.activate(
+                f"Audit log unavailable while recording '{event_type}': {exc}",
+                actor="system:audit-failure",
+            )
+            raise
+
+    def is_registered(self, target: Target) -> bool:
+        """True only for the exact Target object this registry stored.
+
+        Identity (`is`), not equality: a hand-built Target, or a copy of a
+        registered one with a widened scope (e.g. extra methods), is NOT
+        registered, even if its id matches.
+        """
+        with self._lock:
+            return self._targets.get(target.id) is target
 
     def _build_target(self, name, base_url, authorisation_confirmed, additional_hosts, methods):
         if authorisation_confirmed is not True:

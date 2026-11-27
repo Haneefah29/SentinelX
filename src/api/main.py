@@ -9,13 +9,35 @@ Run from the project root with:
 instance Uvicorn serves; tests call `create_app()` with test settings.
 """
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from src.api.routes import safety, system, targets
 from src.api.services import build_services
 from src.config import Settings, get_settings
+from src.monitoring.audit import AuditError
 from src.security.url_validation import normalise_host
+
+
+async def audit_unavailable_handler(request: Request, exc: AuditError) -> JSONResponse:
+    """Any endpoint whose audit write fails answers 503 with a clear reason.
+
+    The component that hit the failure has already refused the action (and,
+    for registration and policy decisions, activated the kill switch); this
+    makes sure the operator sees WHY instead of a bare "500 Internal Server Error".
+    """
+    kill_switch = request.app.state.services.kill_switch
+    return JSONResponse(
+        status_code=503,
+        content={
+            "detail": {
+                "code": "audit_unavailable",
+                "message": f"The audit log could not be written, so the action was refused: {exc}",
+                "kill_switch": kill_switch.status(),
+            }
+        },
+    )
 
 
 def api_allowed_hosts(settings: Settings) -> list[str]:
@@ -48,6 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # The Vite dev proxy forwards the browser's Host (127.0.0.1 / localhost),
     # so the frontend keeps working.
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=api_allowed_hosts(settings))
+    app.add_exception_handler(AuditError, audit_unavailable_handler)
     app.state.services = build_services(settings)
     app.include_router(system.router)
     app.include_router(targets.router)
