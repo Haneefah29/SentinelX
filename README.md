@@ -4,7 +4,7 @@
 
 SentinelX is an AI-powered web application security assessment agent, built for the Agentware 2026 hackathon. It is designed to discover, test, independently verify and report potential vulnerabilities in **explicitly authorised** web applications, with every action gated by deterministic safety policy.
 
-> **Status:** Milestone 3 — controlled HTTP client. SentinelX has a single, policy-gated network path (`SafeHttpClient`), but nothing calls it yet: there is no reconnaissance or testing, and no API endpoint sends requests to targets.
+> **Status:** Milestone 4 — assessment orchestration gate. All network access now goes through `services.open_assessment(target)`, which creates exactly one request budget and one `SafeHttpClient` per assessment (one assessment at a time). There is still no reconnaissance, AI or testing, and no API endpoint starts an assessment.
 
 ## Architecture (current)
 
@@ -16,6 +16,10 @@ frontend/ (React + Vite, :5173)  --/api/*-->  src/api (FastAPI, :8000)
                            |- method / URL syntax / scope (scheme, exact host, port, path)
                            |- request budget, redirect limit
                            '- decision -> src/monitoring/audit.py (fail closed)
+                                   |
+     src/orchestrator/gate.py  NetworkGate: services.open_assessment(target)
+       one assessment at a time; audited start/end; one budget + one client;
+       token revoked + slot released on every exit (normal, error, kill switch)
                                    |
                                    v  only approved, non-dry-run decisions
                          src/tools/http/client.py  SafeHttpClient (the ONLY network path)
@@ -53,7 +57,7 @@ The Vite dev server proxies `/api` requests to the backend, so the browser only 
 | POST | `/api/targets/{id}/scope-check` | Dry-run policy check for a URL (sends nothing) |
 | GET | `/api/safety/status` | Kill switch, limits, operator allowlist |
 | POST | `/api/safety/kill-switch` | Emergency stop (`{"reason": "..."}`) |
-| POST | `/api/safety/kill-switch/reset` | Re-allow actions (`{"reason": "..."}`) |
+| POST | `/api/safety/kill-switch/reset` | Audited reset of the API kill switch **and** the process-wide emergency-stop latch (`{"reason": "..."}`); 409 if an assessment is still active, 503 if the audit log is unavailable |
 | GET | `/api/audit?limit=50` | Recent audit events |
 
 Try them at <http://127.0.0.1:8000/docs>.
@@ -90,6 +94,8 @@ Use two terminals.
 
 Check it: <http://127.0.0.1:8000/api/health> — interactive API docs at <http://127.0.0.1:8000/docs>.
 
+> **Run exactly one worker process.** The "one assessment at a time" slot and the process-wide emergency stop live in the Python process. Do not start the backend with `--workers N` (N > 1) or behind another multi-process server; each process would get its own slot.
+
 **Frontend** (`frontend/` folder):
 
 ```powershell
@@ -120,6 +126,8 @@ src/
   security/kill_switch.py   Emergency stop
   security/limits.py        Request limits and per-assessment budget
   security/destination.py   Destination IP policy (post-DNS checks)
+  orchestrator/gate.py      NetworkGate, assessment sessions (sole entry point)
+  orchestrator/token.py     AssessmentToken (unforgeable proof of a live assessment)
   monitoring/audit.py       Append-only audit log with redaction
   tools/http/client.py      SafeHttpClient: the only permitted network path
   tools/http/backend.py     DNS-pinning network backend and transport
@@ -137,6 +145,9 @@ frontend/
 - Registered targets are kept in memory and are lost when the backend restarts.
 - The DNS-pinning transport replaces a private attribute of httpx's transport (`_pool`); httpx and httpcore are pinned and tests verify the wiring. Upgrading them requires re-running the DNS tests.
 - Compressed (gzip/br) responses are refused rather than decoded.
-- Concurrency and budget limits apply per `SafeHttpClient` instance, so creating several clients would multiply them. The orchestrator milestone must add the `NetworkGate`/assessment-session design in [docs/orchestrator-requirements.md](docs/orchestrator-requirements.md) before anything calls the client.
+- Only one assessment can run at a time **per Python process** (MVP), across every services instance in that process; SentinelX must therefore run as a single worker process.
+- **Process-wide emergency stop:** activating any kill switch in the process (API, operator, audit failure) stops the active assessment, even one opened through another services instance, and sets a latch that makes every gate refuse new assessments. The latch stays set after the assessment ends and is cleared **only** by `POST /api/safety/kill-switch/reset` on the app that owns the reset authority (the first `create_app()` in the process). The reset is refused while an assessment is active, and if any audit write fails the latch stays set. A stopped or failed assessment never resumes.
+- Because any audit failure sets the latch, a broken audit log in any services instance halts all assessments in the process until it is fixed and an audited reset succeeds. See [docs/orchestrator-requirements.md](docs/orchestrator-requirements.md) for what the future scheduler/AI layer must still satisfy (R2).
+- The construction restriction on `SafeHttpClient` is enforced by a runtime token check plus a source-scanning test; Python cannot make a constructor truly private, so deliberately reaching into private attributes could bypass it.
 - The safety API has no authentication; it is intended for local use only.
 - Both servers bind to `127.0.0.1` and are intended for local use only.

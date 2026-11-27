@@ -17,6 +17,7 @@ from src.api.routes import safety, system, targets
 from src.api.services import build_services
 from src.config import Settings, get_settings
 from src.monitoring.audit import AuditError
+from src.orchestrator.gate import designate_emergency_reset_authority
 from src.security.url_validation import normalise_host
 
 
@@ -72,6 +73,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=api_allowed_hosts(settings))
     app.add_exception_handler(AuditError, audit_unavailable_handler)
     app.state.services = build_services(settings)
+    # The API's kill switch becomes the ONE switch allowed to clear the
+    # process-wide emergency-stop latch. First designation wins: a later
+    # create_app() in the same process cannot take over (it gets False).
+    app.state.emergency_reset_authority = designate_emergency_reset_authority(
+        app.state.services.kill_switch, app.state.services.audit
+    )
     app.include_router(system.router)
     app.include_router(targets.router)
     app.include_router(safety.router)

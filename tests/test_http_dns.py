@@ -4,6 +4,7 @@ Key idea: the target host "rebind.test" does not exist in real DNS. If any
 layer below our pinning backend tried to resolve it again, the request
 would fail. The FakeResolver is the only thing that knows its address, and
 the SpyBackend records exactly which address the socket layer was given.
+Both are injected through make_env() -> build_services(network_seams=...).
 """
 
 import asyncio
@@ -15,8 +16,8 @@ from src.tools.http.backend import PinnedNetworkBackend
 from tests.http_support import FakeResolver, SpyBackend
 
 
-def make_rebind_target(make_env, local_server, **overrides):
-    services, _ = make_env(**overrides)
+def rebind_env(make_env, local_server, resolver, spy, **overrides):
+    services, _ = make_env(resolver=resolver, spy=spy, **overrides)
     target = services.targets.register(
         name="rebind", base_url=f"http://rebind.test:{local_server.port}/",
         authorisation_confirmed=True,
@@ -24,20 +25,22 @@ def make_rebind_target(make_env, local_server, **overrides):
     return services, target
 
 
-def run_requests(services, target, resolver, spy, urls):
+def run_requests(services, target, urls):
+    """Send each URL, in order, within ONE assessment session."""
+
     async def go():
-        async with services.create_http_client(target, resolver=resolver, network_backend=spy) as c:
-            return [await c.request("GET", u) for u in urls]
+        async with services.open_assessment(target) as session:
+            return [await session.http.request("GET", u) for u in urls]
 
     return asyncio.run(go())
 
 
 def test_connection_uses_the_validated_ip_not_the_name(make_env, local_server):
-    services, target = make_rebind_target(make_env, local_server)
     resolver = FakeResolver({"rebind.test": [["127.0.0.1"]]})
     spy = SpyBackend()
+    services, target = rebind_env(make_env, local_server, resolver, spy)
 
-    [result] = run_requests(services, target, resolver, spy, [f"http://rebind.test:{local_server.port}/e"])
+    [result] = run_requests(services, target, [f"http://rebind.test:{local_server.port}/e"])
 
     assert result.completed
     assert spy.connects == [("127.0.0.1", local_server.port)]  # IP literal, never the name
@@ -48,12 +51,12 @@ def test_connection_uses_the_validated_ip_not_the_name(make_env, local_server):
 
 def test_dns_rebinding_between_requests_is_blocked(make_env, local_server):
     """First lookup: loopback (allowed). Second lookup: attacker IP (refused)."""
-    services, target = make_rebind_target(make_env, local_server)
     resolver = FakeResolver({"rebind.test": [["127.0.0.1"], ["203.0.113.7"]]})
     spy = SpyBackend()
+    services, target = rebind_env(make_env, local_server, resolver, spy)
     url = f"http://rebind.test:{local_server.port}/e"
 
-    first, second = run_requests(services, target, resolver, spy, [url, url])
+    first, second = run_requests(services, target, [url, url])
 
     assert first.completed
     assert second.outcome == "failed" and second.code == "destination_not_allowed"
@@ -62,11 +65,11 @@ def test_dns_rebinding_between_requests_is_blocked(make_env, local_server):
 
 
 def test_mixed_dns_answer_rejected_before_connecting(make_env, local_server):
-    services, target = make_rebind_target(make_env, local_server)
     resolver = FakeResolver({"rebind.test": [["127.0.0.1", "203.0.113.7"]]})
     spy = SpyBackend()
+    services, target = rebind_env(make_env, local_server, resolver, spy)
 
-    [result] = run_requests(services, target, resolver, spy, [f"http://rebind.test:{local_server.port}/"])
+    [result] = run_requests(services, target, [f"http://rebind.test:{local_server.port}/"])
 
     assert result.code == "destination_not_allowed"
     assert spy.connects == [] and local_server.requests == []
@@ -84,12 +87,12 @@ def test_mixed_dns_answer_rejected_before_connecting(make_env, local_server):
     ],
 )
 def test_bad_resolutions_never_connect(make_env, local_server, answer, code):
-    services, target = make_rebind_target(make_env, local_server)
     script = answer if answer and isinstance(answer[0], Exception) else [answer]
     resolver = FakeResolver({"rebind.test": script})
     spy = SpyBackend()
+    services, target = rebind_env(make_env, local_server, resolver, spy)
 
-    [result] = run_requests(services, target, resolver, spy, [f"http://rebind.test:{local_server.port}/"])
+    [result] = run_requests(services, target, [f"http://rebind.test:{local_server.port}/"])
 
     assert result.outcome == "failed" and result.code == code
     assert spy.connects == []
@@ -97,11 +100,11 @@ def test_bad_resolutions_never_connect(make_env, local_server, answer, code):
 
 
 def test_slow_dns_times_out(make_env, local_server):
-    services, target = make_rebind_target(make_env, local_server, request_timeout_seconds=0.5)
     resolver = FakeResolver({"rebind.test": [["127.0.0.1"]]}, delay=5)
     spy = SpyBackend()
+    services, target = rebind_env(make_env, local_server, resolver, spy, request_timeout_seconds=0.5)
 
-    [result] = run_requests(services, target, resolver, spy, [f"http://rebind.test:{local_server.port}/"])
+    [result] = run_requests(services, target, [f"http://rebind.test:{local_server.port}/"])
 
     assert result.code in ("timeout", "dns_timeout")
     assert result.elapsed_seconds < 2
@@ -109,13 +112,13 @@ def test_slow_dns_times_out(make_env, local_server):
 
 
 def test_ip_literal_targets_are_checked_too(make_env, local_server):
-    services, _ = make_env()
+    resolver = FakeResolver({})
+    spy = SpyBackend()
+    services, _ = make_env(resolver=resolver, spy=spy)
     target = services.targets.register(
         name="ip", base_url=f"http://127.0.0.1:{local_server.port}/", authorisation_confirmed=True
     )
-    resolver = FakeResolver({})
-    spy = SpyBackend()
-    [result] = run_requests(services, target, resolver, spy, [f"http://127.0.0.1:{local_server.port}/ok"])
+    [result] = run_requests(services, target, [f"http://127.0.0.1:{local_server.port}/ok"])
 
     assert result.completed
     assert resolver.calls == []  # IP literals skip DNS but still pass the destination check
@@ -123,26 +126,22 @@ def test_ip_literal_targets_are_checked_too(make_env, local_server):
 
 
 def test_destination_networks_are_enforced_for_ip_literals(make_env, local_server):
-    services, _ = make_env(allowed_destination_networks="10.0.0.0/8")
+    spy = SpyBackend()
+    services, _ = make_env(allowed_destination_networks="10.0.0.0/8", resolver=FakeResolver({}), spy=spy)
     target = services.targets.register(
         name="ip", base_url=f"http://127.0.0.1:{local_server.port}/", authorisation_confirmed=True
     )
-    spy = SpyBackend()
-    [result] = run_requests(services, target, FakeResolver({}), spy, [f"http://127.0.0.1:{local_server.port}/"])
+    [result] = run_requests(services, target, [f"http://127.0.0.1:{local_server.port}/"])
 
     assert result.code == "destination_not_allowed"
     assert spy.connects == []
 
 
 def test_real_system_resolver_for_localhost(make_env, local_server):
-    """Default path (no fake resolver): 'localhost' via the OS hosts file."""
-    services, target = make_env()
+    """Production path (no seams): 'localhost' via the OS hosts file."""
+    services, target = make_env(real_network=True)
 
-    async def go():
-        async with services.create_http_client(target) as client:
-            return await client.request("GET", f"http://localhost:{local_server.port}/ok")
-
-    result = asyncio.run(go())
+    [result] = run_requests(services, target, [f"http://localhost:{local_server.port}/ok"])
     assert result.completed and result.destination_ip in ("127.0.0.1", "::1")
 
 
@@ -152,11 +151,11 @@ def test_real_system_resolver_for_localhost(make_env, local_server):
 def test_transport_really_uses_the_pinned_backend(make_env):
     """Guards against httpx internals changing: if `_pool` were no longer the
     pool used for requests, this (and the rebind tests above) would fail."""
-    services, target = make_env()
+    services, target = make_env(real_network=True)  # production wiring
 
     async def go():
-        async with services.create_http_client(target) as client:
-            return client.transport
+        async with services.open_assessment(target) as session:
+            return session._client.transport
 
     transport = asyncio.run(go())
     assert isinstance(transport.network_backend, PinnedNetworkBackend)
@@ -167,13 +166,10 @@ def test_proxy_environment_variables_are_ignored(make_env, local_server, monkeyp
     dead_proxy = "http://127.0.0.1:9"  # nothing listens on the discard port
     for var in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "all_proxy"):
         monkeypatch.setenv(var, dead_proxy)
-    services, target = make_env()
     spy = SpyBackend()
+    services, target = make_env(spy=spy)
 
-    [result] = run_requests(
-        services, target, FakeResolver({"localhost": [["127.0.0.1"]]}), spy,
-        [f"http://localhost:{local_server.port}/ok"],
-    )
+    [result] = run_requests(services, target, [f"http://localhost:{local_server.port}/ok"])
     assert result.completed
     assert spy.connects == [("127.0.0.1", local_server.port)]  # direct, not via the proxy
 

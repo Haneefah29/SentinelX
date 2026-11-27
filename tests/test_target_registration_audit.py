@@ -18,8 +18,9 @@ import pytest
 from src.monitoring.audit import AuditError
 from src.security.limits import RequestBudget
 from src.security.targets import Target, TargetRegistrationError
+from src.orchestrator.gate import AssessmentError
 from src.tools.http.client import SafeHttpClient
-from tests.http_support import FakeResolver, SpyBackend
+from tests.http_support import SpyBackend
 
 VALID = {"name": "t", "base_url": "http://localhost:3000/", "authorisation_confirmed": True}
 
@@ -153,28 +154,35 @@ def test_non_target_objects_are_refused_without_crashing(services, not_a_target)
     assert decision.code == "target_not_registered"
 
 
-def test_service_refuses_client_for_unregistered_target(services):
-    with pytest.raises(ValueError):
-        services.create_http_client(forged_target())
+def test_no_assessment_for_unregistered_target(services):
+    async def go():
+        async with services.open_assessment(forged_target()):
+            pass
+
+    with pytest.raises(AssessmentError) as exc_info:
+        asyncio.run(go())
+    assert exc_info.value.code == "target_not_registered"
+    assert services.gate.active_session is None  # no slot left occupied
 
 
-def test_no_http_request_with_unregistered_target(make_env, local_server):
-    """Even a client built directly around a forged target sends nothing."""
-    services, real_target = make_env()
-    forged = forged_target(port=local_server.port)
+def test_no_http_client_for_unregistered_target(make_env, local_server):
+    """Even with a REAL live token (borrowed from another assessment), a
+    client for a forged target cannot be built, so nothing is ever sent."""
     spy = SpyBackend()
+    services, real_target = make_env(spy=spy)
+    forged = forged_target(port=local_server.port)
 
     async def go():
-        client = SafeHttpClient(
-            forged, services.policy, services.kill_switch, services.audit,
-            services.limits, services.destinations,
-            resolver=FakeResolver({"localhost": [["127.0.0.1"]]}), network_backend=spy,
-        )
-        async with client:
-            return await client.request("GET", f"http://localhost:{local_server.port}/ok")
+        async with services.open_assessment(real_target) as session:
+            live_token = session._client._token
+            with pytest.raises(PermissionError):
+                SafeHttpClient(
+                    forged, services.policy, services.kill_switch, services.audit,
+                    services.limits, services.destinations,
+                    token=live_token, budget=RequestBudget(10), semaphore=asyncio.Semaphore(1),
+                )
 
-    result = asyncio.run(go())
-    assert result.outcome == "denied" and result.code == "target_not_registered"
+    asyncio.run(go())
     assert local_server.requests == [] and spy.connects == []
 
 

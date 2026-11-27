@@ -1,4 +1,8 @@
-"""Kill switch vs. the HTTP client: blocks new requests, interrupts running ones."""
+"""Kill switch vs. assessments and the HTTP client.
+
+Blocks new assessments and requests, interrupts running ones, and a stopped
+assessment never resumes (a reset only allows a NEW assessment).
+"""
 
 import asyncio
 import threading
@@ -6,22 +10,23 @@ import time
 
 import pytest
 
-from tests.http_support import FakeResolver, SpyBackend
-
-RESOLVER = {"localhost": [["127.0.0.1"]]}
+from src.orchestrator.gate import AssessmentError, reset_emergency_stop
 
 
-def test_no_request_after_activation(make_env, local_server):
+def test_no_assessment_after_activation(make_env, local_server):
     services, target = make_env()
     services.kill_switch.activate("operator stop")
 
     async def go():
-        async with services.create_http_client(target, resolver=FakeResolver(RESOLVER), network_backend=SpyBackend()) as c:
-            return await c.request("GET", f"http://localhost:{local_server.port}/ok")
+        async with services.open_assessment(target) as session:
+            await session.http.request("GET", f"http://localhost:{local_server.port}/ok")
 
-    result = asyncio.run(go())
-    assert result.outcome == "denied" and result.code == "kill_switch_active"
+    with pytest.raises(AssessmentError) as exc_info:
+        asyncio.run(go())
+    assert exc_info.value.code == "kill_switch_active"
     assert local_server.requests == []
+    refused = [e for e in services.audit.recent(50) if e["event_type"] == "assessment_refused"]
+    assert refused[-1]["details"]["code"] == "kill_switch_active"
 
 
 def test_in_flight_request_interrupted_from_another_thread(make_env, local_server):
@@ -33,16 +38,18 @@ def test_in_flight_request_interrupted_from_another_thread(make_env, local_serve
         services.kill_switch.activate("stop during slow request")
 
     async def go():
-        async with services.create_http_client(target, resolver=FakeResolver(RESOLVER), network_backend=SpyBackend()) as c:
+        async with services.open_assessment(target) as session:
             threading.Thread(target=press_stop).start()
-            return await c.request("GET", f"http://localhost:{local_server.port}/slow?s=10")
+            result = await session.http.request("GET", f"http://localhost:{local_server.port}/slow?s=10")
+            return result, session
 
     started = time.monotonic()
-    result = asyncio.run(go())
+    result, session = asyncio.run(go())
 
     assert result.outcome == "cancelled" and result.code == "kill_switch_active"
     assert time.monotonic() - started < 3  # did not wait for the 10s response
-    assert services.kill_switch.pending_count == 0
+    assert session.state == "stopped"
+    assert services.kill_switch.pending_count == 0  # request AND session unregistered
     assert any(e["event_type"] == "http_request_cancelled" for e in services.audit.recent(100))
 
 
@@ -51,11 +58,12 @@ def test_queued_requests_are_cancelled_too(make_env, local_server):
     services, target = make_env(max_concurrent_requests=1, request_timeout_seconds=30)
 
     async def go():
-        async with services.create_http_client(target, resolver=FakeResolver(RESOLVER), network_backend=SpyBackend()) as c:
+        async with services.open_assessment(target) as session:
             url = f"http://localhost:{local_server.port}/slow?s=10"
-            tasks = [asyncio.create_task(c.request("GET", url)) for _ in range(4)]
+            tasks = [asyncio.create_task(session.http.request("GET", url)) for _ in range(4)]
             await asyncio.sleep(0.4)
-            assert services.kill_switch.pending_count == 4  # all registered up front
+            # 4 requests + the session itself, all registered up front
+            assert services.kill_switch.pending_count == 5
             services.kill_switch.activate("stop")
             return await asyncio.gather(*tasks)
 
@@ -68,9 +76,9 @@ def test_stop_during_body_download(make_env, local_server):
     services, target = make_env(request_timeout_seconds=30, max_response_bytes=10_000)
 
     async def go():
-        async with services.create_http_client(target, resolver=FakeResolver(RESOLVER), network_backend=SpyBackend()) as c:
+        async with services.open_assessment(target) as session:
             task = asyncio.create_task(
-                c.request("GET", f"http://localhost:{local_server.port}/drip?n=100&d=0.05")
+                session.http.request("GET", f"http://localhost:{local_server.port}/drip?n=100&d=0.05")
             )
             await asyncio.sleep(0.5)
             services.kill_switch.activate("stop")
@@ -86,29 +94,53 @@ def test_caller_cancellation_propagates(make_env, local_server):
     services, target = make_env(request_timeout_seconds=30)
 
     async def go():
-        async with services.create_http_client(target, resolver=FakeResolver(RESOLVER), network_backend=SpyBackend()) as c:
-            task = asyncio.create_task(c.request("GET", f"http://localhost:{local_server.port}/slow?s=10"))
+        async with services.open_assessment(target) as session:
+            task = asyncio.create_task(
+                session.http.request("GET", f"http://localhost:{local_server.port}/slow?s=10")
+            )
             await asyncio.sleep(0.3)
             task.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await task
             return services.kill_switch.pending_count
 
-    assert asyncio.run(go()) == 0  # registration cleaned up
+    assert asyncio.run(go()) == 1  # only the session itself remains registered
+    assert services.kill_switch.pending_count == 0  # and it is gone after exit
     assert not services.kill_switch.is_active
 
 
-def test_reset_allows_requests_again(make_env, local_server):
+def test_stopped_assessment_never_resumes_but_a_new_one_can_start(make_env, local_server):
     services, target = make_env()
+    url = f"http://localhost:{local_server.port}/ok"
 
-    async def go():
-        async with services.create_http_client(target, resolver=FakeResolver(RESOLVER), network_backend=SpyBackend()) as c:
-            url = f"http://localhost:{local_server.port}/ok"
+    async def first():
+        async with services.open_assessment(target) as session:
             services.kill_switch.activate("stop")
-            blocked = await c.request("GET", url)
+            blocked = await session.http.request("GET", url)
             services.kill_switch.reset("resume")
-            allowed = await c.request("GET", url)
-            return blocked, allowed
+            still_blocked = await session.http.request("GET", url)  # same assessment
+            return blocked, still_blocked, session
 
-    blocked, allowed = asyncio.run(go())
-    assert blocked.code == "kill_switch_active" and allowed.completed
+    async def second():
+        async with services.open_assessment(target) as session:
+            return await session.http.request("GET", url), session
+
+    blocked, still_blocked, old = asyncio.run(first())
+
+    # Activation marks the session "stopped" at once, so even the first
+    # request is refused by the session layer, before reaching the client.
+    assert blocked.code == "assessment_not_active" and blocked.network_attempts == 0
+    assert still_blocked.code == "assessment_not_active"  # stopped is final
+    assert old.state == "stopped"
+
+    # The plain kill_switch.reset() inside first() did NOT clear the
+    # process-wide latch, so no new assessment can start yet...
+    with pytest.raises(AssessmentError) as exc_info:
+        asyncio.run(second())
+    assert exc_info.value.code == "emergency_stop_latched"
+
+    # ...until the explicit, audited reset through the reset authority.
+    reset_emergency_stop(services.kill_switch, "operator resumes")
+    fresh, new = asyncio.run(second())
+    assert fresh.completed and new.state == "completed"
+    assert len(local_server.requests) == 1  # only the new assessment's request

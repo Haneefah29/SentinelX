@@ -1,9 +1,9 @@
 """Wires the safety components together.
 
-There is exactly ONE kill switch, audit log and policy engine per running
-app. They are created here and stored on `app.state`, and route handlers get
-them via `get_services`. Tests build a fresh set each time, so tests never
-share state or write to the real audit log.
+There is exactly ONE kill switch, audit log, policy engine and network gate
+per running app. They are created here and stored on `app.state`, and route
+handlers get them via `get_services`. Tests build a fresh set each time, so
+tests never share state or write to the real audit log.
 """
 
 from dataclasses import dataclass
@@ -12,12 +12,12 @@ from fastapi import Request
 
 from src.config import Settings
 from src.monitoring.audit import AuditLog
+from src.orchestrator.gate import NetworkGate, NetworkSeams
 from src.security.destination import DestinationPolicy
 from src.security.kill_switch import KillSwitch
 from src.security.limits import RequestLimits
 from src.security.policy import PolicyEngine
 from src.security.targets import Target, TargetRegistry
-from src.tools.http.client import SafeHttpClient
 
 
 @dataclass
@@ -29,34 +29,26 @@ class Services:
     targets: TargetRegistry
     policy: PolicyEngine
     destinations: DestinationPolicy
+    gate: NetworkGate
 
-    def create_http_client(
-        self, target: Target, *, resolver=None, network_backend=None
-    ) -> SafeHttpClient:
-        """The one sanctioned way to get an HTTP client, wired to the shared
-        policy engine, kill switch, audit log, limits and destination policy.
+    def open_assessment(self, target: Target):
+        """The ONLY way to obtain network access (see orchestrator/gate.py):
 
-        Only the two test seams are accepted (explicitly, no **kwargs), so no
-        other option, such as disabling TLS verification, can be passed through.
+            async with services.open_assessment(target) as session:
+                result = await session.http.request("GET", url)
 
-        Fails fast for a target that is not registered (the policy engine
-        would deny every request anyway; this makes the mistake obvious).
+        Takes nothing but the target: no networking components, limits or
+        options can be supplied by the caller.
         """
-        if not self.targets.is_registered(target):
-            raise ValueError("HTTP clients can only be created for registered targets.")
-        return SafeHttpClient(
-            target,
-            self.policy,
-            self.kill_switch,
-            self.audit,
-            self.limits,
-            self.destinations,
-            resolver=resolver,
-            network_backend=network_backend,
-        )
+        return self.gate.open_assessment(target)
 
 
-def build_services(settings: Settings) -> Services:
+def build_services(settings: Settings, *, network_seams: NetworkSeams | None = None) -> Services:
+    """Build the app's services.
+
+    `network_seams` is for TESTS ONLY (fake DNS resolver / spy socket layer).
+    The production app (src/api/main.py) never passes it.
+    """
     audit = AuditLog(settings.audit_log_path)
     kill_switch = KillSwitch(audit)
     limits = RequestLimits.from_settings(settings)
@@ -69,7 +61,16 @@ def build_services(settings: Settings) -> Services:
     policy = PolicyEngine(kill_switch, audit, limits, targets)
     # Invalid networks (typos, catch-all 0.0.0.0/0) stop the app at startup.
     destinations = DestinationPolicy(settings.destination_network_allowlist())
-    return Services(settings, audit, kill_switch, limits, targets, policy, destinations)
+    gate = NetworkGate(
+        policy=policy,
+        kill_switch=kill_switch,
+        audit=audit,
+        limits=limits,
+        targets=targets,
+        destinations=destinations,
+        seams=network_seams,
+    )
+    return Services(settings, audit, kill_switch, limits, targets, policy, destinations, gate)
 
 
 def get_services(request: Request) -> Services:

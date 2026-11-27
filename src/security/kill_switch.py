@@ -9,6 +9,10 @@ The kill switch is enforced by code, not by the UI:
 3. Registering new work while the switch is active raises an error, so work
    cannot sneak in after the stop.
 4. It stays active until an explicit, audited reset.
+5. Process-wide reach: activating ANY KillSwitch notifies class-level
+   activation listeners. The assessment gate registers one, so an emergency
+   stop pressed on one services instance also stops the process's active
+   assessment even if it was opened through another instance.
 
 Note for later milestones: to cancel an asyncio task from this (possibly
 different) thread, register `lambda: loop.call_soon_threadsafe(task.cancel)`.
@@ -26,6 +30,15 @@ class KillSwitchActiveError(RuntimeError):
 
 
 class KillSwitch:
+    # Process-wide: called as listener(kill_switch, reason, actor) after ANY
+    # instance is activated. Registered once at import by the gate module.
+    _activation_listeners: list[Callable[["KillSwitch", str, str], object]] = []
+
+    @classmethod
+    def add_activation_listener(cls, listener: Callable[["KillSwitch", str, str], object]) -> None:
+        if listener not in cls._activation_listeners:
+            cls._activation_listeners.append(listener)
+
     def __init__(self, audit: AuditLog):
         self._audit = audit
         self._active = threading.Event()
@@ -113,6 +126,19 @@ class KillSwitch:
                     }
                 )
                 del self._unaudited[:-50]  # keep the most recent 50
+
+        # Process-wide reach (e.g. stop the active assessment even if it
+        # belongs to another services instance). Runs outside our lock; a
+        # failing listener is reported, never silently ignored, and never
+        # prevents the stop above (which has already taken effect).
+        listener_failures = []
+        for listener in list(type(self)._activation_listeners):
+            try:
+                listener(self, reason, actor)
+            except Exception as exc:
+                listener_failures.append(repr(exc))
+        if listener_failures:
+            result["listener_failures"] = listener_failures
         return result
 
     def reset(self, reason: str, actor: str = "operator") -> None:

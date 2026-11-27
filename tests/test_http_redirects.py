@@ -9,15 +9,12 @@ import pytest
 from tests.http_support import FakeResolver, SpyBackend
 
 
-def run(services, target, method, url, resolver=None, spy=None, **kwargs):
-    resolver = resolver or FakeResolver({"localhost": [["127.0.0.1"]]})
-    spy = spy or SpyBackend()
+def run(services, target, method, url, **kwargs):
+    """One request in a fresh assessment (DNS/spy seams come from make_env)."""
 
     async def go():
-        async with services.create_http_client(
-            target, resolver=resolver, network_backend=spy
-        ) as client:
-            return await client.request(method, url, **kwargs)
+        async with services.open_assessment(target) as session:
+            return await session.http.request(method, url, **kwargs)
 
     return asyncio.run(go())
 
@@ -53,11 +50,10 @@ def test_in_scope_redirect_followed(make_env, local_server):
     ],
 )
 def test_malicious_redirect_not_followed(make_env, local_server, location, code):
-    services, target = make_env()
     resolver = FakeResolver({"localhost": [["127.0.0.1"]]})
     spy = SpyBackend()
-    result = run(services, target, "GET", redirect_url(local_server.port, location),
-                 resolver=resolver, spy=spy)
+    services, target = make_env(resolver=resolver, spy=spy)
+    result = run(services, target, "GET", redirect_url(local_server.port, location))
 
     assert result.outcome == "denied" and result.code == code
     assert local_server.paths() == [f"/redirect?code=302&to={quote(location, safe='')}"]
@@ -109,10 +105,10 @@ def test_post_redirect_becomes_get_without_body(make_env, local_server, status):
 @pytest.mark.parametrize("location", ["/echo", "/other/endpoint", "http://evil.example/collect"])
 def test_post_body_never_resent_on_307_308(make_env, local_server, tmp_path, status, location):
     """307/308 would repeat the POST *with its body* elsewhere: always refused."""
-    services, target = make_env(methods=["GET", "POST"])
     spy = SpyBackend()
+    services, target = make_env(methods=["GET", "POST"], spy=spy)
     result = run(services, target, "POST", redirect_url(local_server.port, location, code=status),
-                 spy=spy, content=b"SECRET-POST-BODY")
+                 content=b"SECRET-POST-BODY")
 
     assert result.outcome == "denied" and result.code == "redirect_would_resend_body"
     assert result.status_code == status

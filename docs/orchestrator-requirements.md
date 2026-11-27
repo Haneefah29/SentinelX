@@ -5,6 +5,48 @@ agent orchestrator / assessment lifecycle. They close gaps that Milestone 3
 identified but deliberately did not build, because the orchestrator does not
 exist yet. Each item must ship with regression tests.
 
+## Status (Milestone 4)
+
+| Requirement | Status | Where / tests |
+|---|---|---|
+| R1.1 One gate per process, shared semaphore | Done | `src/orchestrator/gate.py`; `test_concurrency_never_exceeds_the_global_limit` |
+| R1.2 `open_assessment()` sole entry point, one at a time, audited start/end | Done | `test_orchestrator.py` |
+| R1.2a One at a time is **process-wide** (across independent Services/gates) | Done | module-level slot in `gate.py`; `test_process_wide_gate.py` |
+| R1.2b Emergency stop on any kill switch reaches the active assessment | Done | kill-switch activation listener; `test_api_emergency_stop_reaches_an_assessment_opened_elsewhere` |
+| R1.2c Process-wide emergency-stop latch with audited, authority-only reset | Done | `gate.py` (`reset_emergency_stop`); `test_emergency_latch.py` |
+| R1.3 Client receives budget + semaphore, needs a live token, refuses after close | Done | `test_no_requests_after_the_session_closes`, `test_token_cannot_be_forged_or_copied` |
+| R1.4 Guard test | Done | `test_network_boundary.py` (AST scan) |
+| R1.5 Halt propagation | Done | `test_failed_assessment_refuses_everything_even_after_reset` |
+| R2 Network imports only in `src/tools/http/` | Done | `test_network_libraries_imported_only_by_the_http_tool` |
+| R2 Never pass decisions / AI output is a proposal / respect halts in a scheduler | **Open** | applies when a task scheduler and the AI layer are added |
+
+Design decisions taken in Milestone 4:
+- Test seams (fake resolver, spy backend) are injected only through
+  `build_services(..., network_seams=...)`; `open_assessment()` takes only
+  the target.
+- The semaphore is created per session and bound to that session's event
+  loop; using the session or its client from another loop is refused.
+- A stopped or failed assessment never resumes; a kill-switch reset only
+  allows a NEW assessment.
+- The assessment slot is module-level (one per Python process), shared by
+  every NetworkGate. Activating ANY kill switch in the process activates the
+  kill switch of the gate that owns the active assessment, which cancels its
+  in-flight work through the normal path. **Scope: one Python process. The
+  MVP must run as a single worker** (no `uvicorn --workers N`).
+- Any kill-switch activation also sets a process-wide **emergency-stop
+  latch**; while set, every gate refuses new assessments
+  (`emergency_stop_latched`). Only the designated reset authority (the API
+  app's kill switch, first `create_app()` wins, never replaceable) can clear
+  it, via `reset_emergency_stop`: refused while an assessment holds the slot;
+  requires the audited `kill_switch_reset` AND `emergency_latch_cleared`
+  writes to succeed (otherwise the latch stays set and the API switch is
+  re-activated); refused if a new activation occurs during the reset. A plain
+  `KillSwitch.reset()` never clears the latch.
+- Tests start with a clean slot, latch and reset authority, and FAIL if they
+  leak the slot (autouse fixture); the test-only reset is unreachable from
+  `src/` (boundary test).
+- Policy decisions carry an audit-only `context_id` (the assessment id).
+
 ## R1. One network gate, one client and one budget per assessment
 
 ### The gap (confirmed in Milestone 3)

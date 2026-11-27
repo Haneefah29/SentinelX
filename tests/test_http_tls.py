@@ -18,28 +18,36 @@ import pytest
 
 from src.api.services import Services
 from src.config import Settings
+from src.orchestrator.gate import NetworkGate
 from src.tools.http.backend import PinnedTransport
 from src.tools.http.client import SafeHttpClient
-from tests.http_support import FakeResolver, SpyBackend
 
 # ------------------------------------------------------------ no off switch
 
 
 @pytest.mark.parametrize(
-    "func", [SafeHttpClient.__init__, Services.create_http_client, PinnedTransport.__init__]
+    "func",
+    [SafeHttpClient.__init__, Services.open_assessment, NetworkGate.open_assessment,
+     PinnedTransport.__init__],
 )
 def test_no_tls_parameter_exists(func):
     params = set(inspect.signature(func).parameters)
     assert not {"verify", "verify_tls", "ssl_context", "cert", "trust_env"} & params
-    # create_http_client must not accept arbitrary pass-through options
+    # no arbitrary pass-through options either
     assert not any(p.kind is inspect.Parameter.VAR_KEYWORD
                    for p in inspect.signature(func).parameters.values())
+
+
+@pytest.mark.parametrize("func", [Services.open_assessment, NetworkGate.open_assessment])
+def test_assessment_entry_point_takes_only_the_target(func):
+    """No caller-controlled networking components (resolver, backend, TLS...)."""
+    assert list(inspect.signature(func).parameters) == ["self", "target"]
 
 
 def test_constructor_and_service_reject_verify_arguments(make_env):
     services, target = make_env()
     with pytest.raises(TypeError):
-        services.create_http_client(target, verify_tls=False)
+        services.open_assessment(target, verify_tls=False)
     with pytest.raises(TypeError):
         SafeHttpClient(target, services.policy, services.kill_switch, services.audit,
                        services.limits, services.destinations, verify_tls=False)
@@ -55,8 +63,8 @@ def test_settings_have_no_tls_switch(tmp_path):
 
 def _context_of(services, target) -> ssl.SSLContext:
     async def go():
-        async with services.create_http_client(target) as client:
-            return client.transport.ssl_context
+        async with services.open_assessment(target) as session:
+            return session._client.transport.ssl_context
 
     return asyncio.run(go())
 
@@ -126,10 +134,8 @@ def test_self_signed_certificate_is_rejected(make_env, self_signed_https_server)
     )
 
     async def go():
-        async with services.create_http_client(
-            target, resolver=FakeResolver({"localhost": [["127.0.0.1"]]}), network_backend=SpyBackend()
-        ) as client:
-            return await client.request("GET", f"https://localhost:{port}/secret")
+        async with services.open_assessment(target) as session:
+            return await session.http.request("GET", f"https://localhost:{port}/secret")
 
     result = asyncio.run(go())
     assert result.outcome == "failed" and result.code == "connect_failed"

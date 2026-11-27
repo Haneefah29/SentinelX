@@ -16,8 +16,11 @@ Request lifecycle (each step is a separate method below):
            e. redirect? -> policy.authorise_redirect with OUR counter, loop to b.
       4. result returned as an HttpResult (never raises for network problems)
 
-The caller never supplies a budget, a redirect count or a policy decision:
-all of those are owned by the client so they cannot be forged.
+Construction is restricted to the NetworkGate (src/orchestrator/gate.py):
+the client demands a live AssessmentToken plus the assessment's budget and
+concurrency semaphore, all created by the gate. So there is exactly one
+budget and one concurrency limit per assessment. Callers of request() never
+supply a budget, a redirect count or a policy decision.
 """
 
 import asyncio
@@ -27,6 +30,7 @@ from dataclasses import dataclass, field
 import httpx
 
 from src.monitoring.audit import AuditError, AuditLog
+from src.orchestrator.token import AssessmentToken
 from src.security.destination import DestinationError, DestinationPolicy
 from src.security.kill_switch import KillSwitch, KillSwitchActiveError
 from src.security.limits import RequestBudget, RequestLimits
@@ -118,7 +122,7 @@ class _Progress:
 
 
 class SafeHttpClient:
-    """One client per target/assessment. Use as `async with SafeHttpClient(...)`."""
+    """Exactly one per assessment, created ONLY by the NetworkGate."""
 
     def __init__(
         self,
@@ -129,24 +133,39 @@ class SafeHttpClient:
         limits: RequestLimits,
         destination_policy: DestinationPolicy,
         *,
+        token: AssessmentToken,
+        budget: RequestBudget,
+        semaphore: asyncio.Semaphore,
         resolver: Resolver | None = None,
         network_backend=None,
     ):
-        # `resolver` and `network_backend` are test seams. Neither can weaken
-        # safety: whatever a resolver returns is still validated by the
-        # DestinationPolicy, and a custom network_backend is only ever handed
-        # already-validated IP literals by PinnedNetworkBackend.
+        # Only the gate can supply a LIVE token (see orchestrator/token.py),
+        # so a client built anywhere else is refused right here.
+        if not isinstance(token, AssessmentToken) or not token.is_valid():
+            raise PermissionError(
+                "SafeHttpClient can only be created by the NetworkGate for a live assessment."
+            )
+        if token.target_id != getattr(target, "id", None):
+            raise PermissionError("Assessment token does not belong to this target.")
+        if not isinstance(budget, RequestBudget) or not isinstance(semaphore, asyncio.Semaphore):
+            raise TypeError("budget and semaphore must come from the assessment session.")
+        # `resolver` and `network_backend` are test seams (set once via
+        # build_services, never per assessment). Neither can weaken safety:
+        # resolver answers are still validated by the DestinationPolicy, and
+        # a custom network_backend only ever receives validated IP literals.
         # There is deliberately NO option to disable TLS verification.
         self._target = target
         self._policy = policy
         self._kill_switch = kill_switch
         self._audit = audit
         self._limits = limits
-        # The budget is created here, from configuration, never supplied.
-        self._budget = RequestBudget(limits.max_requests_per_assessment)
+        self._token = token
+        # Owned by the assessment session: one budget and one concurrency
+        # limit for the whole assessment.
+        self._budget = budget
+        self._semaphore = semaphore
         # Set (permanently) once an audit write fails: no further requests.
         self._halted_reason: str | None = None
-        self._semaphore = asyncio.Semaphore(limits.max_concurrent_requests)
 
         backend = PinnedNetworkBackend(
             destination_policy, resolver or system_resolver, inner=network_backend
@@ -199,6 +218,21 @@ class SafeHttpClient:
     ) -> HttpResult:
         started = time.monotonic()
         method = method.upper() if isinstance(method, str) else str(method)
+
+        # The assessment is over (or this client was never legitimately
+        # issued): refuse with no audit, policy or network activity at all.
+        if not self._token.is_valid():
+            return HttpResult(
+                "denied", "assessment_closed",
+                "The assessment this client belonged to has ended.", method,
+                elapsed_seconds=time.monotonic() - started,
+            )
+        if asyncio.get_running_loop() is not self._token.loop:
+            return HttpResult(
+                "denied", "wrong_event_loop",
+                "This client belongs to a different event loop.", method,
+                elapsed_seconds=time.monotonic() - started,
+            )
 
         if self._halted_reason is not None:
             # A previous audit failure stopped this assessment for good. Not
@@ -281,10 +315,19 @@ class SafeHttpClient:
     async def _run(self, method, url, headers, content, follow_redirects, started) -> HttpResult:
         progress = _Progress(method=method, started=started)
         async with self._semaphore:  # concurrency limit (waiting is cancellable)
-            decision = self._policy.authorise_request(self._target, method, url, self._budget)
+            decision = self._policy.authorise_request(
+                self._target, method, url, self._budget, context_id=self._token.assessment_id
+            )
             redirects_followed = 0  # OUR counter; callers cannot supply one
 
             while True:
+                if not self._token.is_valid():
+                    # The assessment ended while this request was queued or
+                    # mid-redirect: nothing more is sent.
+                    return self._result(
+                        "denied", "assessment_closed",
+                        "The assessment ended before this hop was sent.", progress,
+                    )
                 refusal = self._approval_problem(decision, url, progress)
                 if refusal:
                     return refusal
@@ -330,6 +373,7 @@ class SafeHttpClient:
                         redirects_followed,
                         self._budget,
                         method=next_method,
+                        context_id=self._token.assessment_id,
                     )
                     redirects_followed += 1
                     continue
@@ -398,8 +442,15 @@ class SafeHttpClient:
                     return self._result("failed", failure.code, failure.message, progress, decision=decision)
                 progress.retries_used += 1
                 # A retry is a new request: it must be authorised (and paid for) again.
+                if not self._token.is_valid():
+                    return self._result(
+                        "denied", "assessment_closed",
+                        "The assessment ended before the retry was sent.", progress,
+                        decision=decision,
+                    )
                 decision = self._policy.authorise_request(
-                    self._target, decision.method, decision.url, self._budget
+                    self._target, decision.method, decision.url, self._budget,
+                    context_id=self._token.assessment_id,
                 )
                 refusal = self._approval_problem(decision, decision.url, progress)
                 if refusal:
@@ -521,7 +572,7 @@ class SafeHttpClient:
         turn the result into an explicit audit failure.
         """
         try:
-            self._audit.record(event_type, **details)
+            self._audit.record(event_type, assessment_id=self._token.assessment_id, **details)
             return None
         except AuditError as exc:
             reason = f"Audit log unavailable while recording '{event_type}': {exc}"

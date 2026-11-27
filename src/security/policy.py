@@ -122,22 +122,35 @@ class PolicyEngine:
         return decision
 
     # -- audited public entry points ---------------------------------------
-    def check_scope(self, target: Target, method: str, url: object) -> PolicyDecision:
+    # `context_id` (all public methods): an optional label, such as an
+    # assessment id, copied into the audit record so events can be grouped
+    # later. It is written to the log and NOTHING else: it never takes part in
+    # any check below.
+
+    def check_scope(
+        self, target: Target, method: str, url: object, *, context_id: str | None = None
+    ) -> PolicyDecision:
         """Dry run: evaluate and audit, but send nothing and use no budget.
 
         The result has dry_run=True and is NOT permission to send a request.
         """
         decision = self._evaluate(target, _normalise_method(method), url)
         decision = PolicyDecision(**{**decision.to_dict(), "dry_run": True})
-        return self._audited(decision, target, action="scope_check", requested_url=url)
+        return self._audited(decision, target, "scope_check", url, context_id)
 
     def authorise_request(
-        self, target: Target, method: str, url: object, budget: RequestBudget
+        self,
+        target: Target,
+        method: str,
+        url: object,
+        budget: RequestBudget,
+        *,
+        context_id: str | None = None,
     ) -> PolicyDecision:
         """Full gate for a real request. Call immediately before sending."""
         decision = self._evaluate(target, _normalise_method(method), url)
         decision = self._apply_budget(decision, budget)
-        return self._audited(decision, target, action="request", requested_url=url)
+        return self._audited(decision, target, "request", url, context_id)
 
     def authorise_redirect(
         self,
@@ -147,6 +160,8 @@ class PolicyEngine:
         redirects_followed: int,
         budget: RequestBudget,
         method: str = "GET",
+        *,
+        context_id: str | None = None,
     ) -> PolicyDecision:
         """Decide whether a redirect may be followed.
 
@@ -160,7 +175,7 @@ class PolicyEngine:
 
         def deny(code: str, reason: str) -> PolicyDecision:
             decision = PolicyDecision(False, code, reason, method, None)
-            return self._audited(decision, target, action="redirect", requested_url=location)
+            return self._audited(decision, target, "redirect", location, context_id)
 
         if redirects_followed >= self.limits.max_redirects:
             return deny("too_many_redirects", f"Redirect limit ({self.limits.max_redirects}) reached.")
@@ -192,19 +207,26 @@ class PolicyEngine:
 
         decision = self._evaluate(target, method, resolved)
         decision = self._apply_budget(decision, budget)
-        return self._audited(decision, target, action="redirect", requested_url=location)
+        return self._audited(decision, target, "redirect", location, context_id)
 
     def _audited(
-        self, decision: PolicyDecision, target: Target, action: str, requested_url: object
+        self,
+        decision: PolicyDecision,
+        target: Target,
+        action: str,
+        requested_url: object,
+        context_id: str | None = None,
     ) -> PolicyDecision:
+        details = dict(
+            action=action,
+            target_id=getattr(target, "id", None),  # tolerate non-Target input
+            requested_url=requested_url if isinstance(requested_url, str) else repr(requested_url),
+            **decision.to_dict(),
+        )
+        if context_id is not None:
+            details["context_id"] = str(context_id)  # audit record only
         try:
-            self._audit.record(
-                "policy_decision",
-                action=action,
-                target_id=getattr(target, "id", None),  # tolerate non-Target input
-                requested_url=requested_url if isinstance(requested_url, str) else repr(requested_url),
-                **decision.to_dict(),
-            )
+            self._audit.record("policy_decision", **details)
         except AuditError as exc:
             # Without a working audit trail nothing may continue: deny this
             # action AND stop everything else via the kill switch.

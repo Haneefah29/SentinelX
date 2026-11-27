@@ -12,23 +12,20 @@ import pytest
 from src.monitoring.audit import AuditError
 from src.security.policy import PolicyDecision
 from src.tools.http.client import USER_AGENT
-from tests.http_support import FakeResolver, SpyBackend
+from tests.http_support import FakeResolver
 
 LOCALHOST_ONLY = {"localhost": [["127.0.0.1"]]}
 
 
-def client_for(services, target, **kwargs):
-    kwargs.setdefault("resolver", FakeResolver(LOCALHOST_ONLY))
-    kwargs.setdefault("network_backend", SpyBackend())  # loopback-only safety net
-    return services.create_http_client(target, **kwargs)
-
-
 def request(services, target, method, url, **kwargs):
-    """Run one request in a fresh client and return the HttpResult."""
+    """Run one request in a fresh assessment session and return the HttpResult.
+
+    Fake DNS + the loopback-only spy backend are injected by make_env().
+    """
 
     async def go():
-        async with client_for(services, target) as client:
-            return await client.request(method, url, **kwargs)
+        async with services.open_assessment(target) as session:
+            return await session.http.request(method, url, **kwargs)
 
     return asyncio.run(go())
 
@@ -71,12 +68,12 @@ def test_raw_url_differences_never_reach_the_wire(make_env, local_server):
     the raw string were ever sent, the resolver would be asked for
     "localhost." and the server would see "Host: localhost.:<port>".
     """
-    services, target = make_env()
     resolver = FakeResolver(LOCALHOST_ONLY)  # knows "localhost" only
+    services, target = make_env(resolver=resolver)
 
     async def go():
-        async with client_for(services, target, resolver=resolver) as client:
-            return await client.request("GET", f"http://localhost.:{local_server.port}/e")
+        async with services.open_assessment(target) as session:
+            return await session.http.request("GET", f"http://localhost.:{local_server.port}/e")
 
     result = asyncio.run(go())
     assert result.completed
@@ -140,12 +137,12 @@ def test_destructive_methods_cannot_even_be_registered(make_env, method):
     ],
 )
 def test_out_of_scope_denied_without_dns_or_network(make_env, local_server, url_template, code):
-    services, target = make_env()
     resolver = FakeResolver(LOCALHOST_ONLY)
+    services, target = make_env(resolver=resolver)
 
     async def go():
-        async with client_for(services, target, resolver=resolver) as client:
-            return await client.request("GET", url_template.format(port=local_server.port))
+        async with services.open_assessment(target) as session:
+            return await session.http.request("GET", url_template.format(port=local_server.port))
 
     result = asyncio.run(go())
     assert result.outcome == "denied" and result.code == code
@@ -188,7 +185,7 @@ def test_dry_run_decision_is_never_sent(make_env, local_server, monkeypatch):
     services, target = make_env()
     url = f"http://localhost:{local_server.port}/ok"
 
-    def fake_authorise(target, method, url, budget):
+    def fake_authorise(target, method, url, budget, **kwargs):
         return PolicyDecision(True, "allowed", "dry", method, url, dry_run=True)
 
     monkeypatch.setattr(services.policy, "authorise_request", fake_authorise)
@@ -256,9 +253,9 @@ def test_concurrency_limit_enforced(make_env, local_server):
     services, target = make_env(max_concurrent_requests=2)
 
     async def go():
-        async with client_for(services, target) as client:
+        async with services.open_assessment(target) as session:
             url = f"http://localhost:{local_server.port}/concurrency"
-            return await asyncio.gather(*(client.request("GET", url) for _ in range(6)))
+            return await asyncio.gather(*(session.http.request("GET", url) for _ in range(6)))
 
     results = asyncio.run(go())
     assert all(r.completed for r in results)
@@ -269,10 +266,10 @@ def test_budget_exhausted(make_env, local_server):
     services, target = make_env(max_requests_per_assessment=3)
 
     async def go():
-        async with client_for(services, target) as client:
+        async with services.open_assessment(target) as session:
             url = f"http://localhost:{local_server.port}/ok"
-            results = [await client.request("GET", url) for _ in range(4)]
-            return results, client.requests_used, client.requests_remaining
+            results = [await session.http.request("GET", url) for _ in range(4)]
+            return results, session.requests_used, session.requests_remaining
 
     results, used, remaining = asyncio.run(go())
     assert [r.code for r in results] == ["ok", "ok", "ok", "request_budget_exhausted"]
@@ -337,7 +334,7 @@ def test_audit_records_decision_and_response(make_env, local_server):
     request(services, target, "GET", f"http://localhost:{local_server.port}/ok")
 
     types = [e["event_type"] for e in events(services)]
-    assert types[-2:] == ["policy_decision", "http_response"]
+    assert types[-4:] == ["assessment_started", "policy_decision", "http_response", "assessment_ended"]
     response_event = events(services, "http_response")[-1]["details"]
     assert response_event["status_code"] == 200
     assert response_event["destination_ip"] == "127.0.0.1"
@@ -371,13 +368,31 @@ def test_response_discarded_if_it_cannot_be_audited(make_env, local_server, monk
     assert services.kill_switch.is_active  # and everything else stops too
 
 
-def test_request_not_sent_if_decision_cannot_be_audited(make_env, local_server, monkeypatch):
+def test_no_assessment_at_all_if_audit_is_broken(make_env, local_server, monkeypatch):
+    """Whole log broken: `assessment_started` fails, so no session exists."""
     services, target = make_env()
 
     def broken(event_type, **details):
         raise AuditError("disk full")
 
     monkeypatch.setattr(services.audit, "record", broken)
+    with pytest.raises(AuditError):
+        request(services, target, "GET", f"http://localhost:{local_server.port}/ok")
+
+    assert local_server.requests == []
+    assert services.kill_switch.is_active
+
+
+def test_request_not_sent_if_decision_cannot_be_audited(make_env, local_server, monkeypatch):
+    services, target = make_env()
+    real = services.audit.record
+
+    def broken_decisions(event_type, **details):
+        if event_type == "policy_decision":
+            raise AuditError("disk full")
+        return real(event_type, **details)
+
+    monkeypatch.setattr(services.audit, "record", broken_decisions)
     result = request(services, target, "GET", f"http://localhost:{local_server.port}/ok")
 
     assert result.outcome == "failed" and result.code == "audit_unavailable"

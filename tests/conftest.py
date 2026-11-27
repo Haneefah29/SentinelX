@@ -14,6 +14,30 @@ from src.config import Settings
 from src.security.limits import RequestBudget
 
 
+@pytest.fixture(autouse=True)
+def _no_leaked_assessment_slot():
+    """The assessment slot, the emergency-stop latch and the reset authority
+    are process-wide, so one test could leak them into the next. Every test
+    starts clean. A test that LEAVES the slot occupied fails loudly (the
+    leak is reported, never hidden). A latch left set is cleared without
+    failing: many tests deliberately end in a stopped state.
+
+    `_reset_process_state_for_tests` is test-only: tests/test_network_boundary.py
+    fails if any code under src/ references it.
+    """
+    from src.orchestrator import gate
+
+    gate._reset_process_state_for_tests()
+    yield
+    leaked = gate.active_assessment()
+    gate._reset_process_state_for_tests()
+    if leaked is not None:
+        pytest.fail(
+            f"Test leaked the process-wide assessment slot "
+            f"(assessment {leaked.assessment_id}, state {leaked.state})."
+        )
+
+
 @pytest.fixture
 def settings(tmp_path):
     return Settings(
@@ -70,10 +94,20 @@ def make_env(tmp_path, local_server):
 
     Limits default to small values so tests run fast; override per test,
     e.g. make_env(max_concurrent_requests=1, methods=["GET", "POST"]).
-    """
-    from tests.http_support import free_port
 
-    def factory(*, methods=None, extra_ports=(), base_path="/", **overrides):
+    Networking test seams are injected HERE, through build_services(), never
+    through open_assessment():
+      * resolver: defaults to a fake DNS that knows only localhost=127.0.0.1
+      * spy:      defaults to the loopback-only SpyBackend safety net
+      * real_network=True: use the real OS resolver and sockets (no seams)
+    """
+    from src.orchestrator.gate import NetworkSeams, designate_emergency_reset_authority
+    from tests.http_support import FakeResolver, SpyBackend, free_port
+
+    def factory(
+        *, methods=None, extra_ports=(), base_path="/",
+        resolver=None, spy=None, real_network=False, **overrides,
+    ):
         values = dict(
             audit_log_path=str(tmp_path / "audit.jsonl"),
             allowed_target_hosts="localhost,127.0.0.1,rebind.test",
@@ -86,7 +120,16 @@ def make_env(tmp_path, local_server):
             max_requests_per_assessment=50,
         )
         values.update(overrides)
-        services = build_services(Settings(**values))
+        seams = None
+        if not real_network:
+            seams = NetworkSeams(
+                resolver=resolver or FakeResolver({"localhost": [["127.0.0.1"]]}),
+                network_backend=spy or SpyBackend(),
+            )
+        services = build_services(Settings(**values), network_seams=seams)
+        # Act like the API app: the FIRST services built in a test becomes the
+        # emergency-reset authority (later ones are ordinary instances).
+        designate_emergency_reset_authority(services.kill_switch, services.audit)
         target = services.targets.register(
             name="local test server",
             base_url=f"http://localhost:{local_server.port}{base_path}",
