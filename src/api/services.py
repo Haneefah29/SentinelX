@@ -10,14 +10,20 @@ from dataclasses import dataclass
 
 from fastapi import Request
 
+from src.agent.model_client import ClaudeTestSelector
+from src.agent.proposals import ProposalGuard
+from src.agent.runner import AgentRunner
 from src.config import Settings
 from src.monitoring.audit import AuditLog
+from src.orchestrator.assessment import AssessmentManager
 from src.orchestrator.gate import NetworkGate, NetworkSeams
 from src.security.destination import DestinationPolicy
 from src.security.kill_switch import KillSwitch
 from src.security.limits import RequestLimits
 from src.security.policy import PolicyEngine
 from src.security.targets import Target, TargetRegistry
+from src.verification.engine import VerificationEngine
+from src.verification.findings import FindingStore
 
 
 @dataclass
@@ -30,6 +36,12 @@ class Services:
     policy: PolicyEngine
     destinations: DestinationPolicy
     gate: NetworkGate
+    # Milestone 7: the end-to-end assessment flow
+    engine: VerificationEngine
+    guard: ProposalGuard
+    runner: AgentRunner
+    selector: ClaudeTestSelector
+    assessments: AssessmentManager
 
     def open_assessment(self, target: Target):
         """The ONLY way to obtain network access (see orchestrator/gate.py):
@@ -43,11 +55,18 @@ class Services:
         return self.gate.open_assessment(target)
 
 
-def build_services(settings: Settings, *, network_seams: NetworkSeams | None = None) -> Services:
+def build_services(
+    settings: Settings,
+    *,
+    network_seams: NetworkSeams | None = None,
+    model_client: object | None = None,
+) -> Services:
     """Build the app's services.
 
-    `network_seams` is for TESTS ONLY (fake DNS resolver / spy socket layer).
-    The production app (src/api/main.py) never passes it.
+    `network_seams` and `model_client` are for TESTS ONLY (fake DNS resolver
+    / spy socket layer; a fake Claude client). The production app
+    (src/api/main.py) passes neither: the real Claude client is created
+    lazily from `ANTHROPIC_API_KEY` only when a model call is attempted.
     """
     audit = AuditLog(settings.audit_log_path)
     kill_switch = KillSwitch(audit)
@@ -70,7 +89,17 @@ def build_services(settings: Settings, *, network_seams: NetworkSeams | None = N
         destinations=destinations,
         seams=network_seams,
     )
-    return Services(settings, audit, kill_switch, limits, targets, policy, destinations, gate)
+    engine = VerificationEngine(audit=audit, kill_switch=kill_switch, registry=targets, store=FindingStore())
+    guard = ProposalGuard(audit=audit, kill_switch=kill_switch, registry=targets, policy=policy)
+    runner = AgentRunner(engine=engine, audit=audit, kill_switch=kill_switch)
+    selector = ClaudeTestSelector(audit=audit, kill_switch=kill_switch,
+                                  api_key=settings.anthropic_api_key, client=model_client)
+    assessments = AssessmentManager(
+        open_assessment=gate.open_assessment, targets=targets, engine=engine, guard=guard,
+        runner=runner, selector=selector, audit=audit, kill_switch=kill_switch,
+    )
+    return Services(settings, audit, kill_switch, limits, targets, policy, destinations, gate,
+                    engine, guard, runner, selector, assessments)
 
 
 def get_services(request: Request) -> Services:

@@ -13,7 +13,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from src.api.routes import safety, system, targets
+from src.api.routes import assessments, safety, system, targets
 from src.api.services import build_services
 from src.config import Settings, get_settings
 from src.monitoring.audit import AuditError
@@ -82,6 +82,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(system.router)
     app.include_router(targets.router)
     app.include_router(safety.router)
+    app.include_router(assessments.router)
     return app
 
 

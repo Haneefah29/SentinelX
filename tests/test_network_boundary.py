@@ -89,6 +89,31 @@ def test_network_libraries_imported_only_by_the_http_tool():
     assert offenders == []
 
 
+MODEL_CLIENT = SRC / "agent" / "model_client.py"
+MODEL_SDK_ROOTS = {"anthropic", "httpx2", "httpcore2", "aiohttp", "requests", "urllib3"}
+
+
+def test_claude_sdk_imported_only_by_the_model_client():
+    """The Claude API is a separate, documented outbound path: it may exist
+    in exactly one module, which never sees the target's HTTP client."""
+    offenders = []
+    for path in source_files():
+        for node in ast.walk(parse(path)):
+            names = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                names = [node.module]
+            for name in names:
+                root = name.split(".")[0]
+                if root in MODEL_SDK_ROOTS and not (path == MODEL_CLIENT and root == "anthropic"):
+                    offenders.append(f"{path.relative_to(SRC)}:{node.lineno} imports {name}")
+    assert offenders == []
+    tree = parse(MODEL_CLIENT)
+    attrs = {n.attr for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    assert not attrs & {"http", "_client_http", "request", "open_assessment"}  # never the target path
+
+
 def test_test_only_reset_is_never_used_by_production_code():
     """The process-slot reset exists for tests only. Nothing under src/ may
     call or reference it (its own definition is a FunctionDef, not a use)."""

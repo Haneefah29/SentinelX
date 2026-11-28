@@ -28,6 +28,12 @@ class LocalTestServer:
         self.bodies: list[bytes] = []  # exact bodies sent by reflection routes
         self.reflect_once_hits = 0
         self.hits: dict[str, int] = {}
+        # SQL error simulation on /rest/products/search (set per test).
+        self.sql_behavior: str | None = None
+        self.sql_quote_hits = 0
+        # Per-test static pages: {path: (status, content_type, body_str)}.
+        # Checked before the built-in routes; empty by default.
+        self.site: dict[str, tuple[int, str, str]] = {}
         self.active = 0
         self.max_active = 0
         self._lock = threading.Lock()
@@ -104,6 +110,9 @@ def _make_handler(server: LocalTestServer):
             q = {k: v[0] for k, v in parse_qs(parts.query).items()}
             path = parts.path
 
+            if path in server.site:
+                status, content_type, text = server.site[path]
+                return self._send(status, text.encode("utf-8"), {"Content-Type": content_type})
             if path == "/ok":
                 return self._send(200, b"hello")
             if path == "/big":
@@ -190,6 +199,32 @@ def _make_handler(server: LocalTestServer):
                     + ("more filler " * 40) + "</body></html>"
                 )
                 return self._send_recorded(200, page, html_type)
+
+            # ---- SQL error simulation on the ALLOWLISTED search endpoint.
+            # `server.sql_behavior` (set per test) decides how a quote is handled.
+            if path == "/rest/products/search":
+                behavior = server.sql_behavior
+                has_quote = "'" in value
+                odd_quote = value.count("'") % 2 == 1
+                signature = f'SQLITE_ERROR: unrecognized token: "{value}"'
+                clean = "results for your search"
+                if behavior == "signal":  # lone quote breaks the query; doubled quote is clean
+                    return self._send_recorded(500 if odd_quote else 200,
+                                               signature if odd_quote else clean, html_type)
+                if behavior == "any_quote":  # control (doubled) ALSO errors -> not injection-specific
+                    return self._send_recorded(500 if has_quote else 200,
+                                               signature if has_quote else clean, html_type)
+                if behavior == "generic":  # a non-SQL server error (no signature)
+                    return self._send_recorded(500, "Internal Server Error", html_type)
+                if behavior == "always_error":  # even the baseline errors with a signature
+                    return self._send_recorded(500, signature, html_type)
+                if behavior == "no_reproduce":  # signature only on the FIRST quoted probe
+                    if odd_quote:
+                        server.sql_quote_hits += 1
+                        if server.sql_quote_hits == 1:
+                            return self._send_recorded(500, signature, html_type)
+                    return self._send_recorded(200, clean, html_type)
+                return self._send_recorded(200, clean, html_type)  # "clean"/default
 
             # Default: echo what the server received (proves what was SENT).
             echo = {

@@ -568,6 +568,7 @@ unchanged. What was actually built:
 | 4 | Assessment orchestration gate (one assessment, token, emergency-stop latch) | Committed |
 | 5 | Verification engine and findings store (reflected-input method, evidence, audit-first findings) | Committed |
 | 6 | Agent guardrails (deterministic proposal guard, sequential run loop, agent boundary tests) | Committed |
+| 7 | Minimal end-to-end demo (recon, envelope, Claude selection with R3, manager, report, API, UI) | In progress |
 
 Remaining plan (in priority order):
 

@@ -21,7 +21,7 @@ exist yet. Each item must ship with regression tests.
 | R2 AI output is a proposal | Done (M6) | `src/agent/proposals.py` (`ProposalGuard`): strict JSON, item allowlist, target from the session, `normalise_observation` + policy dry run, code-enforced limits; `test_agent_proposals.py` |
 | R2 Respect halts in a scheduler | Done (M6) | `src/agent/runner.py` (`AgentRunner`): halt check before every verification, stop on audit failure / terminal refusal, no retries; `test_agent_runner.py` |
 | R2 Never pass decisions / never bypass the client | Done (M6) | `src/agent/` only calls `VerificationEngine.verify()`; AST guard `test_agent_boundary.py` |
-| R3 Per-assessment model-call/batch limit counting failed and malformed responses | **Open (AI milestone)** | see R3 below; current gap pinned by `test_whole_batch_refusals_do_not_consume_the_item_budget_r3` |
+| R3 Per-assessment model-call/batch limit counting failed and malformed responses | Done (M7) | `src/agent/model_client.py`: 1 call per assessment, module-level ledger keyed by the live assessment (a new selector cannot reset it), counted before the attempt, every outcome counts, `max_retries=0`, pre-call audit failure blocks the call; `test_model_client.py`. The guard-level gap remains pinned by `test_whole_batch_refusals_do_not_consume_the_item_budget_r3` and is now bounded by this limit |
 
 Design decisions taken in Milestone 4:
 - Test seams (fake resolver, spy backend) are injected only through

@@ -12,7 +12,7 @@ start instead.
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     max_response_bytes: int = Field(2_000_000, ge=1024, le=10_000_000)
     max_redirects: int = Field(3, ge=0, le=10)
     max_retries: int = Field(1, ge=0, le=3)
+
+    # --- Claude API (Milestone 7, optional) -------------------------------
+    # Read from ANTHROPIC_API_KEY (environment or .env). A SecretStr: its
+    # value is never printed, logged, audited or returned by the API. If it
+    # is missing, AI test selection reports `model_not_configured`.
+    anthropic_api_key: SecretStr | None = Field(default=None, validation_alias="ANTHROPIC_API_KEY")
 
     def api_host_allowlist(self) -> list[str]:
         return [h.strip() for h in self.api_allowed_hosts.split(",") if h.strip()]

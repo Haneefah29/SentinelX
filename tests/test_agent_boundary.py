@@ -28,7 +28,13 @@ ALLOWED_FROM = {
     "src.verification.observations": {"ObservationRejected", "normalise_observation"},
     "src.verification.engine": {"VerificationEngine"},
     "src.verification.models": {"Observation", "EngineOutcome", "FindingAction"},
+    # Milestone 7: the only names the agent may use from reconnaissance.
+    "src.tools.reconnaissance.recon": {"Candidate"},
 }
+# The ONLY src.tools module the agent may import (reconnaissance data type).
+ALLOWED_TOOLS_MODULES = {"src.tools.reconnaissance.recon"}
+# The ONLY agent module allowed to import the Claude SDK.
+SDK_MODULE_OWNER = "model_client.py"
 FORBIDDEN_ATTRIBUTES = {
     "http", "_client", "request", "reset", "register", "_set_state", "_records", "_failed_closed",
     "fail_closed", "commit", "add_history", "reserve", "_live_token", "check", "authorise",
@@ -46,7 +52,20 @@ def _tree(path):
 
 
 def test_agent_package_exists():
-    assert {p.name for p in AGENT_FILES} >= {"__init__.py", "proposals.py", "runner.py"}
+    assert {p.name for p in AGENT_FILES} >= {"__init__.py", "proposals.py", "runner.py",
+                                              "envelope.py", "model_client.py", "selection.py"}
+
+
+def test_model_client_uses_the_fixed_model_and_no_fallback_or_retries():
+    from src.agent import model_client
+
+    source = (AGENT_DIR / "model_client.py").read_text(encoding="utf-8")
+    assert model_client.MODEL == "claude-sonnet-5-5"
+    assert model_client.MAX_MODEL_CALLS_PER_ASSESSMENT == 1
+    assert "max_retries=0" in source
+    for forbidden in ("fallbacks", "server-side-fallback", "betas", "with_options", "max_retries=1",
+                      "max_retries=2"):
+        assert forbidden not in source, forbidden
 
 
 @pytest.mark.parametrize("path", AGENT_FILES, ids=lambda p: p.name)
@@ -56,9 +75,13 @@ def test_agent_imports_only_approved_modules_and_names(path):
             for alias in node.names:
                 assert alias.name not in FORBIDDEN_MODULES, f"{path.name}: import {alias.name}"
                 assert not alias.name.startswith("src."), f"{path.name}: use 'from ... import'"
+                if alias.name.split(".")[0] == "anthropic":
+                    assert path.name == SDK_MODULE_OWNER, f"{path.name}: imports the Claude SDK"
         elif isinstance(node, ast.ImportFrom) and node.module:
             assert node.module not in FORBIDDEN_MODULES, f"{path.name}: from {node.module}"
-            assert not node.module.startswith("src.tools"), f"{path.name}: {node.module}"
+            assert node.module.split(".")[0] != "anthropic", f"{path.name}: from {node.module}"
+            if node.module.startswith("src.tools"):
+                assert node.module in ALLOWED_TOOLS_MODULES, f"{path.name}: {node.module}"
             if node.module in ALLOWED_FROM:
                 extra = {a.name for a in node.names} - ALLOWED_FROM[node.module]
                 assert not extra, f"{path.name}: {node.module} -> {sorted(extra)}"
@@ -102,12 +125,13 @@ def test_limits_are_code_constants_with_the_approved_values():
     assert runner.MAX_VERIFICATIONS_PER_RUN == 50
 
 
-def test_nothing_outside_the_agent_imports_the_agent_package():
-    """Not wired into Services/API in this milestone."""
+def test_only_the_assessment_manager_and_services_import_the_agent_package():
+    """Milestone 7 wiring: exactly these two modules may use the agent layer."""
     src = AGENT_DIR.parent
+    allowed = {src / "orchestrator" / "assessment.py", src / "api" / "services.py"}
     offenders = []
     for path in src.rglob("*.py"):
-        if AGENT_DIR in path.parents:
+        if AGENT_DIR in path.parents or path in allowed:
             continue
         for node in ast.walk(_tree(path)):
             if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("src.agent"):

@@ -4,7 +4,7 @@
 
 SentinelX is an AI-powered web application security assessment agent, built for the Agentware 2026 hackathon. It is designed to discover, test, independently verify and report potential vulnerabilities in **explicitly authorised** web applications, with every action gated by deterministic safety policy.
 
-> **Status:** Milestone 6 — agent guardrails. The safety foundation (scope, policy engine, controlled HTTP client, assessment gate, kill switch, audit), a verification engine with an audit-first findings store (Milestone 5), and the deterministic guardrails a future AI layer must pass through (Milestone 6) are built and tested. There is still **no reconnaissance, no AI model integration, no API endpoint that starts an assessment, and no report or findings UI** — those are the next milestone. See [SAFETY.md](SAFETY.md) for the guardrails.
+> **Status:** Milestone 7 — minimal end-to-end assessment. From the dashboard you register an authorised target, press **Start**, and SentinelX runs reconnaissance, asks Claude to choose which discovered inputs to test (one model call, treated as untrusted proposals), validates the proposals deterministically, verifies them and shows evidence-backed findings. **Stop** is the kill switch. See [SAFETY.md](SAFETY.md) for every guardrail.
 
 ## Architecture (current)
 
@@ -30,9 +30,15 @@ frontend/ (React + Vite, :5173)  --/api/*-->  src/api (FastAPI, :8000)
                                 resolve once -> validate every IP (security/destination.py)
                                 -> connect to that IP literal (Host/SNI keep the hostname)
 
-     src/agent/  (Milestone 6; not yet wired to the API)
-       proposals.py  ProposalGuard: untrusted model text -> validated observations
-       runner.py     AgentRunner: sequential runs, halt checks, no retries
+     src/orchestrator/assessment.py  AssessmentManager (Milestone 7): one run at a time
+       recon -> envelope -> Claude (1 call, R3) -> selection -> guard -> runner -> report
+     src/tools/reconnaissance/recon.py  depth-1 links, GET forms, script paths (session.http)
+     src/agent/
+       envelope.py      untrusted target data as escaped JSON; fixed system prompt
+       model_client.py  ClaudeTestSelector: the ONLY Claude API caller (async, no retries)
+       selection.py     model candidate ids -> recon URLs (the model never writes URLs)
+       proposals.py     ProposalGuard: untrusted proposals -> validated observations
+       runner.py        AgentRunner: sequential runs, halt checks, no retries
                                    |  only via engine.verify()
      src/verification/  (Milestone 5)
        engine.py     VerificationEngine: pre-checks, dispatch, audit-first findings
@@ -70,6 +76,10 @@ The Vite dev server proxies `/api` requests to the backend, so the browser only 
 | POST | `/api/safety/kill-switch` | Emergency stop (`{"reason": "..."}`) |
 | POST | `/api/safety/kill-switch/reset` | Audited reset of the API kill switch **and** the process-wide emergency-stop latch (`{"reason": "..."}`); 409 if an assessment is still active, 503 if the audit log is unavailable |
 | GET | `/api/audit?limit=50` | Recent audit events |
+| POST | `/api/assessments` | Start an assessment of a registered target (`{"target_id": "...", "mode": "full"\|"recon_only"}`; `mode` optional, default `full`); 409 if one is running or the kill switch is active |
+| GET | `/api/assessments/current` | Current/latest run: stage, status, counts |
+| GET | `/api/assessments/{run_id}` | One run's status |
+| GET | `/api/assessments/{run_id}/report` | JSON report (409 while running) |
 
 Try them at <http://127.0.0.1:8000/docs>.
 
@@ -115,6 +125,13 @@ npm.cmd run dev
 
 Open <http://127.0.0.1:5173>. The status pill in the header shows **Backend online** when the frontend can reach the backend.
 
+### Running a demo assessment
+
+1. Start OWASP Juice Shop **bound to localhost only**, e.g. `docker run --rm -p 127.0.0.1:3000:3000 bkimminich/juice-shop`. Never scan the public Juice Shop demo site.
+2. Optional, for AI test selection: add `ANTHROPIC_API_KEY=...` to your local `.env` (never commit it). Without a key the run stops at the selection stage with `model_not_configured`.
+3. In the dashboard: register `http://127.0.0.1:3000/` (tick the authorisation box), select it, press **Start**. Watch the stages, then read the findings and evidence. **Stop** activates the kill switch; **Reset emergency stop** performs the audited reset.
+4. The findings store keeps at most 10 assessments and never evicts history. After 10 runs (or if it fails closed after an audit error), **restart the backend**.
+
 Stop either server with `Ctrl+C` in its terminal.
 
 ## Tests
@@ -144,7 +161,11 @@ src/
   tools/http/backend.py     DNS-pinning network backend and transport
   security/text_redaction.py  Shared redaction machinery (audit and evidence use separate policies)
   verification/             Observations, catalogue, reflection method, evidence, engine, findings store
-  agent/                    Proposal guard and sequential run loop (guardrails for the AI layer)
+  agent/                    Envelope, Claude selector (R3), selection mapping, proposal guard, run loop
+  tools/reconnaissance/     Minimal reconnaissance (links, GET forms, script paths)
+  orchestrator/assessment.py  End-to-end assessment manager (one run at a time)
+  reporting/report.py       JSON assessment report
+  api/routes/assessments.py Start / status / report endpoints
 tests/                      pytest suite (local-only: 127.0.0.1 test servers, fake DNS)
   http_support.py           Local test server, fake resolver, loopback-only spy backend
 frontend/
@@ -155,9 +176,10 @@ frontend/
 
 ## Known limitations
 
-- No reconnaissance, AI model integration, assessment-trigger endpoint, report or findings UI yet. Verification, findings and the agent guardrails exist as tested library code, but nothing in the API runs them.
-- Only one verification method exists (`reflected_input`, GET query parameters). There is no SQLi module.
-- Findings and verification history are kept in memory only; a findings store that has failed closed recovers only by restarting the process.
+- Only one verification method exists (`reflected_input`, GET query parameters). Single-page apps such as Juice Shop may offer few server-side reflection points, so a demo run can honestly report no confirmed findings.
+- Reconnaissance is deliberately minimal (depth 1, 10 pages, 3 scripts, 30 candidates); AI selection makes exactly one model call per assessment.
+- Findings, verification history and run records are kept in memory only. The findings store keeps at most 10 assessments; after that (or after it fails closed) the backend must be restarted.
+- The Claude API is a second outbound network path (to Anthropic only); it receives only candidate ids, paths, parameter names, source kinds and flags.
 - Registered targets are kept in memory and are lost when the backend restarts.
 - The DNS-pinning transport replaces a private attribute of httpx's transport (`_pool`); httpx and httpcore are pinned and tests verify the wiring. Upgrading them requires re-running the DNS tests.
 - Compressed (gzip/br) responses are refused rather than decoded.
