@@ -8,6 +8,7 @@
 """
 
 import gzip
+import html
 import ipaddress
 import json
 import socket
@@ -24,6 +25,9 @@ _CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 class LocalTestServer:
     def __init__(self):
         self.requests: list[dict] = []
+        self.bodies: list[bytes] = []  # exact bodies sent by reflection routes
+        self.reflect_once_hits = 0
+        self.hits: dict[str, int] = {}
         self.active = 0
         self.max_active = 0
         self._lock = threading.Lock()
@@ -78,6 +82,13 @@ def _make_handler(server: LocalTestServer):
 
         do_GET = do_POST = do_HEAD = do_PUT = do_DELETE = do_PATCH = _handle
 
+        def _send_recorded(self, status, text, headers):
+            """Send a text body and record the exact bytes (for hash checks)."""
+            body = text.encode("utf-8")
+            with server._lock:
+                server.bodies.append(body)
+            return self._send(status, body, headers)
+
         def _send(self, status, body=b"", headers=None, length=True):
             self.send_response(status)
             for name, value in (headers or {}).items():
@@ -131,6 +142,54 @@ def _make_handler(server: LocalTestServer):
             if path == "/concurrency":
                 time.sleep(0.3)
                 return self._send(200, b"done")
+
+            # ---- reflection routes (Milestone 5). `q` is reflected per route.
+            value = q.get("q", "")
+            html_type = {"Content-Type": "text/html; charset=utf-8"}
+            reflect_pages = {
+                "/reflect": lambda v: f"<html><body><p>Results for: {v}</p></body></html>",
+                "/reflect-encoded": lambda v: f"<html><body><p>Results for: {html.escape(v, quote=True)}</p></body></html>",
+                "/no-reflect": lambda v: "<html><body><p>No results.</p></body></html>",
+                "/reflect-other": lambda v: f"<html><body><p>{html.escape(q.get('other', ''))}</p></body></html>",
+            }
+            if path in reflect_pages:
+                return self._send_recorded(200, reflect_pages[path](value), html_type)
+            if path == "/reflect-json":
+                return self._send_recorded(200, '{"q": "' + value + '"}', {"Content-Type": "application/json"})
+            if path == "/reflect-text":
+                return self._send_recorded(200, f"you sent {value}", {"Content-Type": "text/plain"})
+            if path == "/reflect-bad-charset":
+                return self._send_recorded(200, f"<p>{value}</p>", {"Content-Type": "text/html; charset=bogus-xyz"})
+            if path == "/reflect-once":
+                with server._lock:
+                    server.reflect_once_hits += 1
+                    first = server.reflect_once_hits == 1
+                page = f"<p>{value}</p>" if first else "<p>nothing</p>"
+                return self._send_recorded(200, page, html_type)
+            if path == "/reflect-404":
+                return self._send_recorded(404, f"<p>Not found: {value}</p>", html_type)
+            if path in ("/reflect-200-then-500", "/reflect-500-then-200", "/reflect-201"):
+                with server._lock:
+                    server.hits[path] = server.hits.get(path, 0) + 1
+                    hit = server.hits[path]
+                status = {"/reflect-200-then-500": 200 if hit == 1 else 500,
+                          "/reflect-500-then-200": 500 if hit == 1 else 200,
+                          "/reflect-201": 201}[path]
+                return self._send_recorded(status, f"<p>Results for: {value}</p>", html_type)
+            if path == "/reflect-secrets":
+                # Decoys NEAR the reflection (must be redacted in the excerpt)
+                # and one value FAR from it (must be outside the excerpt).
+                page = (
+                    "<html><body>" + "FARAWAYVALUE " + ("filler text " * 40)
+                    + '<form><input name="csrf" value="9f86d081884c7d659a2feaa0c55ad015">'
+                    + '<a href="/reset/ab12cd34ef56gh78">reset</a> '
+                    + '<a href="http://h/x?token=DECOYTOKEN1">x</a> '
+                    + "contact: victim.person@example.test "
+                    + f"<p>Results for: {value}</p>"
+                    + " api key AKIAABCDEFGH12345678 </form>"
+                    + ("more filler " * 40) + "</body></html>"
+                )
+                return self._send_recorded(200, page, html_type)
 
             # Default: echo what the server received (proves what was SENT).
             echo = {

@@ -19,8 +19,9 @@ different) thread, register `lambda: loop.call_soon_threadsafe(task.cancel)`.
 """
 
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Callable
+from typing import Callable, Iterator
 
 from src.monitoring.audit import AuditLog
 
@@ -49,6 +50,7 @@ class KillSwitch:
         self.activated_at: datetime | None = None
         # Activations whose audit write failed (see activate()).
         self._unaudited: list[dict] = []
+        self._barrier_owner: int | None = None  # thread holding activation_barrier()
 
     @property
     def is_active(self) -> bool:
@@ -74,6 +76,36 @@ class KillSwitch:
                 self._cancellers.pop(handle, None)
 
         return unregister
+
+    @contextmanager
+    def activation_barrier(self) -> Iterator[bool]:
+        """Briefly hold off activation of THIS switch for a short critical section.
+
+        Yields True if the switch is inactive; it then stays inactive until
+        the block exits. activate() called meanwhile (from any thread) waits
+        for the block to finish and then proceeds normally, so the block and
+        an activation can never interleave.
+
+        Scope: only activation of this KillSwitch instance is held off. A
+        process-wide emergency stop sets the gate's latch first and reaches
+        this switch afterwards (through the gate's activation listener), so
+        the latch can become set while the barrier is held.
+
+        Rules for the body (it holds this switch's lock):
+          * keep it short: no awaits, no network, at most one audit write;
+          * never call a method of this switch that takes the same lock
+            (activate, reset, register_cancellable, status, pending_count,
+            or a nested activation_barrier). A nested barrier raises
+            RuntimeError instead of deadlocking.
+        """
+        if self._barrier_owner == threading.get_ident():
+            raise RuntimeError("activation_barrier() is not reentrant")
+        with self._lock:
+            self._barrier_owner = threading.get_ident()
+            try:
+                yield not self.is_active
+            finally:
+                self._barrier_owner = None
 
     @property
     def pending_count(self) -> int:

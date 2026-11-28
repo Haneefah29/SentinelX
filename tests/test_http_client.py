@@ -341,13 +341,22 @@ def test_audit_records_decision_and_response(make_env, local_server):
     assert response_event["bytes"] == 5
 
 
-def test_secrets_in_urls_redacted_in_http_events(make_env, local_server, tmp_path):
+def test_all_query_and_fragment_values_redacted_in_http_events(make_env, local_server, tmp_path):
+    """End to end through the real client: request, decision and response
+    events on disk contain parameter NAMES but no query or fragment VALUES."""
     services, target = make_env()
-    request(services, target, "GET", f"http://localhost:{local_server.port}/e?token=SuperSecret1&q=ok")
+    values = {"token": "SuperSecret1", "sig": "SigVal2", "k": "KVal3", "ssn": "SsnVal4",
+              "page": "PageVal5", "frag": "FragVal6", "enc": "EncVal7"}
+    url = (f"http://localhost:{local_server.port}/e?token={values['token']}&sig={values['sig']}"
+           f"&k={values['k']}&ssn={values['ssn']}&page={values['page']}&api%5Fkey={values['enc']}"
+           f"#{values['frag']}")
+    result = request(services, target, "GET", url)
+    assert result.completed
 
     content = (tmp_path / "audit.jsonl").read_text(encoding="utf-8")
-    assert "SuperSecret1" not in content
-    assert "q=ok" in content
+    leaked = sorted(label for label, value in values.items() if value in content)
+    assert leaked == []  # labels only: never print the values
+    assert "sig=[REDACTED]" in content and "page=[REDACTED]" in content
 
 
 def test_response_discarded_if_it_cannot_be_audited(make_env, local_server, monkeypatch):
