@@ -4,7 +4,7 @@
 
 SentinelX is an AI-powered web application security assessment agent, built for the Agentware 2026 hackathon. It is designed to discover, test, independently verify and report potential vulnerabilities in **explicitly authorised** web applications, with every action gated by deterministic safety policy.
 
-> **Status:** Milestone 4 — assessment orchestration gate. All network access now goes through `services.open_assessment(target)`, which creates exactly one request budget and one `SafeHttpClient` per assessment (one assessment at a time). There is still no reconnaissance, AI or testing, and no API endpoint starts an assessment.
+> **Status:** Milestone 6 — agent guardrails. The safety foundation (scope, policy engine, controlled HTTP client, assessment gate, kill switch, audit), a verification engine with an audit-first findings store (Milestone 5), and the deterministic guardrails a future AI layer must pass through (Milestone 6) are built and tested. There is still **no reconnaissance, no AI model integration, no API endpoint that starts an assessment, and no report or findings UI** — those are the next milestone. See [SAFETY.md](SAFETY.md) for the guardrails.
 
 ## Architecture (current)
 
@@ -29,6 +29,15 @@ frontend/ (React + Vite, :5173)  --/api/*-->  src/api (FastAPI, :8000)
                            '- src/tools/http/backend.py  DNS pinning:
                                 resolve once -> validate every IP (security/destination.py)
                                 -> connect to that IP literal (Host/SNI keep the hostname)
+
+     src/agent/  (Milestone 6; not yet wired to the API)
+       proposals.py  ProposalGuard: untrusted model text -> validated observations
+       runner.py     AgentRunner: sequential runs, halt checks, no retries
+                                   |  only via engine.verify()
+     src/verification/  (Milestone 5)
+       engine.py     VerificationEngine: pre-checks, dispatch, audit-first findings
+       reflection.py reflected_input method (uses session.http only)
+       findings.py   in-memory, per-assessment FindingStore with hard limits
 ```
 
 The Vite dev server proxies `/api` requests to the backend, so the browser only talks to one origin.
@@ -46,7 +55,9 @@ The Vite dev server proxies `/api` requests to the backend, so the browser only 
 - **Controlled HTTP client** (`SafeHttpClient`): every request is authorised by the policy engine and only the canonical approved URL is sent. DNS answers are validated against `SENTINELX_ALLOWED_DESTINATION_NETWORKS` (default loopback only) and the socket connects to the validated IP itself, so DNS rebinding cannot redirect it. Proxies from environment variables are ignored. Each request has an overall deadline, a response-size cap, a concurrency limit, connect-only retries for GET/HEAD (re-authorised each time), and a per-client request budget. Compressed responses are refused. Redirects are followed manually with the client's own counter; 307/308 redirects of a POST are refused so a request body is never re-sent elsewhere. TLS certificate and hostname verification are always on and cannot be disabled by argument, setting or environment variable.
 - **Only registered targets can be used:** the policy engine accepts only the exact `Target` object stored by an audited registration; hand-built or modified copies are refused (`target_not_registered`). If a registration cannot be audited, nothing is stored and the API answers `503 audit_unavailable`.
 - **Audit failures halt everything:** if any audit write fails, the result is `audit_unavailable`, that client refuses all further requests, and the kill switch is activated. A kill-switch activation that cannot be audited still takes effect, is reported in `/api/safety/status` (`unaudited_events`), and is written into the log by the next (audited) reset.
-- **Audit trail** in `traces/audit.jsonl` (JSON Lines), with secrets redacted (sensitive field names, URL credentials, and query/fragment parameters such as `token`, `api_key`, `password`, `secret`). If the audit log cannot be written, actions are denied.
+- **Audit trail** in `traces/audit.jsonl` (JSON Lines). Redaction is allowlist-based: sensitive field names are redacted whole, every query/fragment value and URL credential is redacted, and only allowlisted path segments are kept. If the audit log cannot be written, actions are denied.
+- **Verification, not claims:** a finding is created only from a SentinelX verification result through fixed rules; observation/AI claims (severity, confidence, description) are never used. Reflected input is reported as reflection, never as confirmed XSS.
+- **Agent guardrails:** model output can only *propose* a category, an in-scope URL and a query parameter; the guard enforces size, batch and per-assessment limits in code, and the run loop stops on any halt and never retries. Details in [SAFETY.md](SAFETY.md).
 
 ### Safety API
 
@@ -131,6 +142,9 @@ src/
   monitoring/audit.py       Append-only audit log with redaction
   tools/http/client.py      SafeHttpClient: the only permitted network path
   tools/http/backend.py     DNS-pinning network backend and transport
+  security/text_redaction.py  Shared redaction machinery (audit and evidence use separate policies)
+  verification/             Observations, catalogue, reflection method, evidence, engine, findings store
+  agent/                    Proposal guard and sequential run loop (guardrails for the AI layer)
 tests/                      pytest suite (local-only: 127.0.0.1 test servers, fake DNS)
   http_support.py           Local test server, fake resolver, loopback-only spy backend
 frontend/
@@ -141,7 +155,9 @@ frontend/
 
 ## Known limitations
 
-- Nothing uses the HTTP client yet: no reconnaissance, AI reasoning, testing, verification or reporting.
+- No reconnaissance, AI model integration, assessment-trigger endpoint, report or findings UI yet. Verification, findings and the agent guardrails exist as tested library code, but nothing in the API runs them.
+- Only one verification method exists (`reflected_input`, GET query parameters). There is no SQLi module.
+- Findings and verification history are kept in memory only; a findings store that has failed closed recovers only by restarting the process.
 - Registered targets are kept in memory and are lost when the backend restarts.
 - The DNS-pinning transport replaces a private attribute of httpx's transport (`_pool`); httpx and httpcore are pinned and tests verify the wiring. Upgrading them requires re-running the DNS tests.
 - Compressed (gzip/br) responses are refused rather than decoded.

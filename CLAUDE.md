@@ -553,7 +553,38 @@ Keep frontend and backend responsibilities separate.
 
 ## 11. Development Milestones
 
-Work through these milestones in order.
+### Actual progress (updated during Milestone 6)
+
+The original plan below was re-sequenced during the hackathon: the network
+safety foundation was built before reconnaissance and AI, and verification
+before the vulnerability modules. The architecture in sections 4–7 is
+unchanged. What was actually built:
+
+| # | Milestone as built | Status |
+|---|---|---|
+| 1 | Project foundation (FastAPI, React/Vite, config, tests) | Committed |
+| 2 | Target scope and safety foundation (registration, policy engine, kill switch, audit) | Committed |
+| 3 | Controlled HTTP client (DNS pinning, budgets, limits, redirects, TLS) | Committed |
+| 4 | Assessment orchestration gate (one assessment, token, emergency-stop latch) | Committed |
+| 5 | Verification engine and findings store (reflected-input method, evidence, audit-first findings) | Committed |
+| 6 | Agent guardrails (deterministic proposal guard, sequential run loop, agent boundary tests) | Committed |
+
+Remaining plan (in priority order):
+
+- **Milestone 7 — Minimal end-to-end demo:** assessment trigger, minimal
+  reconnaissance (links/forms/query parameters), Claude test selection
+  through the proposal guard, execution through the run loop, visible
+  findings/report. The untrusted-content envelope for model input belongs
+  here, as does a deterministic per-assessment model-call/batch limit that
+  counts failed and malformed responses (requirement R3 in
+  `docs/orchestrator-requirements.md`).
+- **Milestone 8 — SQLi module** (only if time allows).
+- **Milestone 9 — Trap Pack and reliability testing** (only with the
+  developer's explicit approval to use the Trap Pack files).
+- **Milestone 10 — Final integration and submission** (AGENT.md, docs,
+  clean install, demo recording, secret check).
+
+The original milestone descriptions follow for reference.
 
 ### Milestone 1 — Project Foundation
 - Establish the project structure.

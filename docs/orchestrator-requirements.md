@@ -5,7 +5,7 @@ agent orchestrator / assessment lifecycle. They close gaps that Milestone 3
 identified but deliberately did not build, because the orchestrator does not
 exist yet. Each item must ship with regression tests.
 
-## Status (Milestone 4)
+## Status (Milestone 4; R2 completed in Milestone 6)
 
 | Requirement | Status | Where / tests |
 |---|---|---|
@@ -18,7 +18,10 @@ exist yet. Each item must ship with regression tests.
 | R1.4 Guard test | Done | `test_network_boundary.py` (AST scan) |
 | R1.5 Halt propagation | Done | `test_failed_assessment_refuses_everything_even_after_reset` |
 | R2 Network imports only in `src/tools/http/` | Done | `test_network_libraries_imported_only_by_the_http_tool` |
-| R2 Never pass decisions / AI output is a proposal / respect halts in a scheduler | **Open** | applies when a task scheduler and the AI layer are added |
+| R2 AI output is a proposal | Done (M6) | `src/agent/proposals.py` (`ProposalGuard`): strict JSON, item allowlist, target from the session, `normalise_observation` + policy dry run, code-enforced limits; `test_agent_proposals.py` |
+| R2 Respect halts in a scheduler | Done (M6) | `src/agent/runner.py` (`AgentRunner`): halt check before every verification, stop on audit failure / terminal refusal, no retries; `test_agent_runner.py` |
+| R2 Never pass decisions / never bypass the client | Done (M6) | `src/agent/` only calls `VerificationEngine.verify()`; AST guard `test_agent_boundary.py` |
+| R3 Per-assessment model-call/batch limit counting failed and malformed responses | **Open (AI milestone)** | see R3 below; current gap pinned by `test_whole_batch_refusals_do_not_consume_the_item_budget_r3` |
 
 Design decisions taken in Milestone 4:
 - Test seams (fake resolver, spy backend) are injected only through
@@ -46,6 +49,31 @@ Design decisions taken in Milestone 4:
   leak the slot (autouse fixture); the test-only reset is unreachable from
   `src/` (boundary test).
 - Policy decisions carry an audit-only `context_id` (the assessment id).
+
+## R3. Model-call / batch limit (mandatory for the AI integration milestone)
+
+**Gap (identified in Milestone 6 review, deliberately not built in M6):**
+`ProposalGuard`'s 100-proposal limit counts items it *examines*. A batch
+refused **whole** (not text, over 32 KB, invalid JSON, duplicate keys, wrong
+shape, more than 20 items) contains no examinable items, so it does not
+consume that limit. A misbehaving model could therefore keep producing
+malformed responses; each one is cheap, refused and audited, but nothing
+bounds how many there are. Pinned by
+`test_agent_proposals.py::test_whole_batch_refusals_do_not_consume_the_item_budget_r3`.
+
+**Requirement for the layer that calls the model:**
+
+1. A deterministic, code-enforced **per-assessment limit on model calls**
+   (equivalently, on batches submitted to the guard).
+2. It counts **every** call/response: successful, failed (API error,
+   timeout), refused, malformed, oversized and empty responses alike.
+3. When reached: no further model calls in that assessment; audited; the
+   assessment continues or ends cleanly with what it has (no retries beyond
+   the limit).
+4. The limit is a code constant (or bounded setting), never a model instruction.
+5. Regression tests: a model that returns only malformed output stops after
+   exactly the limit; failed API calls count; the limit resets only for a new
+   assessment.
 
 ## R1. One network gate, one client and one budget per assessment
 
