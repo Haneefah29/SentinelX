@@ -129,7 +129,7 @@ def test_method_signature_accepts_no_payload_or_criteria():
 
     params = set(inspect.signature(verify_reflected_input).parameters)
     assert params == {"observation", "session", "audit", "kill_switch"}
-    assert catalogue.METHOD_FOR_CATEGORY == {catalogue.Category.REFLECTED_INPUT: "reflected_input"}
+    assert catalogue.METHOD_FOR_CATEGORY[catalogue.Category.REFLECTED_INPUT] == "reflected_input"
 
 
 # ============================================================ non-confirmed outcomes

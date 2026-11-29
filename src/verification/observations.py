@@ -29,6 +29,7 @@ from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from src.monitoring.audit import AuditError
 from src.orchestrator.gate import AssessmentSession, active_assessment
+from src.security.endpoint_policy import is_allowlisted, is_sensitive
 from src.security.policy import PolicyEngine
 from src.security.targets import TargetRegistry
 from src.security.text_redaction import redact_every_segment, redact_free_text
@@ -118,6 +119,19 @@ def normalise_observation(
     source = _enum_value(Source, raw.get("source") or "manual", "invalid_source", "source")
 
     url = _normalise_url(raw["url"], parameter, target, policy, session.assessment_id)
+
+    # Independent re-enforcement of the endpoint safety policy (the recon stage
+    # applies the same classifier; neither layer relies on the other). Sensitive
+    # or state-changing endpoints are refused for testing, whatever the category.
+    if is_sensitive(urlsplit(url).path):
+        _reject("sensitive_endpoint", "url",
+                "This endpoint is sensitive or state-changing and is excluded from testing.")
+    # Defence in depth: sql_error may only target an exact read-only allowlist
+    # match (the verifier re-checks this independently). Sensitive refusal above
+    # always takes precedence.
+    if category is Category.SQL_ERROR and not is_allowlisted(urlsplit(url).path):
+        _reject("not_allowlisted", "url",
+                "This endpoint is not on the read-only allowlist for sql_error testing.")
 
     return Observation(
         id=uuid.uuid4().hex[:16],

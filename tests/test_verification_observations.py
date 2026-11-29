@@ -314,6 +314,34 @@ def test_only_get_is_supported(env, method):
     )
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/rest/user/change-password", "/rest/user/security-question", "/api/Users", "/account/delete",
+     "/admin/panel"],
+    ids=["change_password", "security_question", "users", "delete", "admin"],
+)
+def test_sensitive_endpoints_are_refused_with_no_request(env, path):
+    services, target, spy, base = env
+    error = rejection(services, target, raw_for(target, base, url=f"{base}{path}?q=1"))
+    assert error.code == "sensitive_endpoint" and error.field == "url"
+    assert spy.connects == []  # validation never connects
+
+
+def test_safe_endpoint_is_still_accepted(env):
+    services, target, _, base = env
+    obs, _ = validate(services, target, raw_for(target, base, url=f"{base}/search?q=1&page=2"))
+    assert obs.url == f"{base}/search?page=2"
+
+
+@pytest.mark.parametrize("path", ["/%2/admin", "/%GG", "/a%", "/%zz/search"],
+                         ids=["one_digit", "bad_hex", "trailing", "early_bad"])
+def test_malformed_percent_escapes_rejected_before_any_connection(env, path):
+    services, target, spy, base = env
+    error = rejection(services, target, raw_for(target, base, url=f"{base}{path}?q=1"))
+    assert error.code and error.field == "url"  # rejected (URL validation or policy)
+    assert spy.connects == []  # nothing was sent anywhere
+
+
 def test_post_rejected_even_when_target_allows_post(make_env, local_server):
     services, target = make_env(methods=["GET", "POST"])
     base = f"http://localhost:{local_server.port}"

@@ -48,8 +48,12 @@ from src.verification.models import (
 MAX_RETAINED_ASSESSMENTS = 10
 MAX_FINDINGS_PER_ASSESSMENT = 200
 MAX_RESULTS_PER_ASSESSMENT = 500
-MAX_EVIDENCE_PER_RESULT = 2  # the reflection method sends at most 2 requests
-MAX_EVIDENCE_PER_ASSESSMENT = MAX_RESULTS_PER_ASSESSMENT * MAX_EVIDENCE_PER_RESULT
+# Strict, code-enforced cap on evidence records per verification result.
+# reflected_input sends 2 requests; sql_error sends up to 4 (baseline, probe,
+# control, repeat). 4 is the bounded maximum for any current method -- NOT a
+# general relaxation; the engine rejects any result exceeding it.
+MAX_EVIDENCE_PER_RESULT = 4
+MAX_EVIDENCE_PER_ASSESSMENT = MAX_RESULTS_PER_ASSESSMENT * MAX_EVIDENCE_PER_RESULT  # 500 * 4 = 2000
 MAX_REFERENCES_PER_LIST = 20
 
 REFERENCE_LISTS = ("verification_result_ids", "evidence_ids", "observation_ids")

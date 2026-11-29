@@ -881,7 +881,8 @@ def test_engine_never_reads_observation_claims():
 
 
 def test_dispatch_table_matches_the_catalogue():
-    assert set(engine_mod._METHODS) == set(engine_mod.METHOD_FOR_CATEGORY) == {Category.REFLECTED_INPUT}
+    assert set(engine_mod._METHODS) == set(engine_mod.METHOD_FOR_CATEGORY) == {
+        Category.REFLECTED_INPUT, Category.SQL_ERROR}
     assert engine_mod._METHODS[Category.REFLECTED_INPUT] is reflection_module.verify_reflected_input
 
 

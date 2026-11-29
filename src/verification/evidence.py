@@ -164,3 +164,56 @@ def capture_evidence(
         destination_ip=result.destination_ip,
         captured_at=datetime.now(timezone.utc),
     )
+
+
+def excerpt_around_match(text: str, match: "re.Match", marker: str) -> str:
+    """Bounded window around a regex match (cut BEFORE redaction), with the
+    probe's own marker replaced by a placeholder, then markup-redacted."""
+    start, end = match.span()
+    window = text[max(0, start - EXCERPT_CONTEXT): end + EXCERPT_CONTEXT]
+    window = window.replace(marker, MARKER_PLACEHOLDER)
+    return redact_markup_excerpt(window, path_policy=evidence_path_segment)
+
+
+def capture_signal_evidence(
+    *,
+    observation: Observation,
+    attempt: int,
+    execution_url: str,
+    marker: str,
+    result: HttpResult,
+    signature: "re.Pattern",
+) -> Evidence:
+    """Evidence for a NON-reflection method (e.g. sql_error): records the
+    request/response and, if `signature` matches the decoded body, a bounded
+    redacted excerpt around the FIRST match. Never stores the full body; the
+    excerpt is capped at EXCERPT_CONTEXT chars each side so unrelated response
+    content cannot be exposed. `reflected*` are always False here."""
+    body = result.content or b""
+    content_type = _content_type(result)
+    completed = result.completed
+    decoded = _decode(body, content_type) if completed else ""
+    match = signature.search(decoded) if completed else None
+    excerpt = excerpt_around_match(decoded, match, marker) if match else None
+    return Evidence(
+        id=uuid.uuid4().hex[:16],
+        assessment_id=observation.assessment_id,
+        observation_id=observation.id,
+        attempt=attempt,
+        request_method="GET",
+        request_url_display=display_url(execution_url),
+        parameter=observation.parameter,
+        marker=marker,
+        http_outcome=result.outcome,
+        http_code=result.code,
+        status_code=result.status_code,
+        content_type=content_type[:100] if content_type else None,
+        html_response=is_html(content_type),
+        body_sha256=hashlib.sha256(body).hexdigest() if completed else None,
+        body_length=len(body),
+        excerpt=excerpt,
+        reflected=False,
+        reflected_unencoded=False,
+        destination_ip=result.destination_ip,
+        captured_at=datetime.now(timezone.utc),
+    )

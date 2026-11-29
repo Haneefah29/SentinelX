@@ -61,11 +61,13 @@ from src.verification.models import (
     Observation,
 )
 from src.verification.reflection import COMPLETION_UNAUDITED_NOTE, verify_reflected_input
+from src.verification.sqli_error import verify_sql_error
 
 # Category -> the ONE method function. Code-defined; nothing in an
 # observation can select or add a method.
 _METHODS = {
     Category.REFLECTED_INPUT: verify_reflected_input,
+    Category.SQL_ERROR: verify_sql_error,
 }
 
 # reflection.py's contract: its own finish-audit failure is reported as this

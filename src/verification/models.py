@@ -19,9 +19,12 @@ from enum import StrEnum
 class Category(StrEnum):
     """What was VERIFIED. Deliberately narrow: reflected_input means the
     marker came back in the response; it does NOT mean script execution
-    (XSS) was demonstrated."""
+    (XSS) was demonstrated. sql_error means a database syntax error was
+    triggered by a single quote (a POTENTIAL injection signal); it does NOT
+    mean data access or a confirmed SQL injection was demonstrated."""
 
     REFLECTED_INPUT = "reflected_input"
+    SQL_ERROR = "sql_error"
 
 
 class ParameterLocation(StrEnum):
@@ -72,6 +75,13 @@ FINDING_RULES: dict[tuple[Category, VerificationStatus], tuple[FindingStatus, Co
     (Category.REFLECTED_INPUT, VerificationStatus.INCONCLUSIVE): (
         FindingStatus.POTENTIAL, Confidence.MEDIUM, Severity.INFO,
     ),
+    # A reproduced database-error signal with a clean control. POTENTIAL only:
+    # severity reflects IMPACT IF the injection is real; confidence/status
+    # communicate the uncertainty. There is deliberately NO (SQL_ERROR,
+    # CONFIRMED) rule, so this method can never produce a confirmed finding.
+    (Category.SQL_ERROR, VerificationStatus.INCONCLUSIVE): (
+        FindingStatus.POTENTIAL, Confidence.MEDIUM, Severity.MEDIUM,
+    ),
 }
 
 # Static, accurate text per category. Says exactly what was verified.
@@ -88,6 +98,21 @@ CATEGORY_TEXT: dict[Category, dict[str, str]] = {
         "remediation": (
             "Apply context-appropriate output encoding to this value wherever it is "
             "written into HTML, and validate the parameter against an allowlist."
+        ),
+    },
+    Category.SQL_ERROR: {
+        "title": "Potential error-based SQL injection signal",
+        "description": (
+            "A single quote sent in this query parameter triggered a database syntax "
+            "error that a valid doubled quote did not, reproduced with two independent "
+            "probes while a plain baseline request stayed clean. This suggests the value "
+            "may be concatenated into a SQL query without parameterisation. Data access "
+            "and exploitation were NOT attempted; this is a POTENTIAL signal, not a "
+            "confirmed SQL injection, and should be verified manually."
+        ),
+        "remediation": (
+            "Use parameterised queries / prepared statements for this value instead of "
+            "string concatenation, and do not expose database error messages to clients."
         ),
     },
 }

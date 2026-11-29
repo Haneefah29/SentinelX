@@ -138,11 +138,16 @@ def test_correspondence_rejects_mismatches_and_oversized_fields(mutate, code):
     assert F.correspondence_problem(o, "reflected_input", mutate(o, outcome(o))) == code
 
 
-def test_three_evidence_records_are_rejected():
+def test_up_to_four_evidence_records_accepted_five_rejected():
+    """The cap is 4 (sql_error sends 4 requests); 5 is still rejected."""
     o = obs()
-    evidence = (ev(o, 1), ev(o, 2), ev(o, 3))
-    assert F.correspondence_problem(o, "reflected_input",
-                                    VerificationOutcome(result(o, S.CONFIRMED, evidence), evidence))
+    assert F.MAX_EVIDENCE_PER_RESULT == 4
+    four = tuple(ev(o, i) for i in range(1, 5))
+    assert F.correspondence_problem(
+        o, "reflected_input", VerificationOutcome(result(o, S.NOT_REPRODUCED, four), four)) is None
+    five = tuple(ev(o, i) for i in range(1, 6))
+    assert F.correspondence_problem(
+        o, "reflected_input", VerificationOutcome(result(o, S.NOT_REPRODUCED, five), five))
 
 
 def test_fields_at_exact_limits_are_accepted_not_truncated():
