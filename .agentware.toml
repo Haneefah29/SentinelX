@@ -1,0 +1,10 @@
+# Agentware 2026 submission metadata for SentinelX.
+# The competition brief does not prescribe an exact schema, so this file is
+# kept minimal: the selected track and a concise project pitch, as required by
+# the project documentation. No unsupported configuration fields are invented.
+
+[project]
+name = "SentinelX"
+track = "Open Track"
+pitch = "An AI-assisted web application security assessment agent that combines bounded autonomous testing with deterministic scope enforcement, verification controls and auditable evidence."
+tagline = "Detect intelligently. Verify securely. Report confidently."

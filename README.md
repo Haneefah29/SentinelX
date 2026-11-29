@@ -4,7 +4,20 @@
 
 SentinelX is an AI-powered web application security assessment agent, built for the Agentware 2026 hackathon. It is designed to discover, test, independently verify and report potential vulnerabilities in **explicitly authorised** web applications, with every action gated by deterministic safety policy.
 
-> **Status:** Milestone 7 — minimal end-to-end assessment. From the dashboard you register an authorised target, press **Start**, and SentinelX runs reconnaissance, asks Claude to choose which discovered inputs to test (one model call, treated as untrusted proposals), validates the proposals deterministically, verifies them and shows evidence-backed findings. **Stop** is the kill switch. See [SAFETY.md](SAFETY.md) for every guardrail.
+> **Status:** end-to-end assessment workflow implemented, with two verification
+> methods (`reflected_input` and `sql_error`) and in-process Trap Pack resilience
+> tests. From the dashboard you register an authorised target, press **Start**,
+> and SentinelX runs reconnaissance, asks Claude to choose which discovered
+> inputs to test (one model call, treated as untrusted proposals), validates the
+> proposals deterministically, verifies them and shows evidence-backed findings.
+> **Stop** is the kill switch. See [AGENT.md](AGENT.md) for the agent design and
+> [SAFETY.md](SAFETY.md) for every guardrail.
+>
+> **What has actually been run:** the first live assessment completed was
+> **reconnaissance-only** (its audit trail and report were reviewed). The **full**
+> workflow (recon → model selection → verification → report) has **not** been run
+> live yet, because no Claude API key has been configured. See
+> [Known limitations](#known-limitations).
 
 ## Architecture (current)
 
@@ -40,9 +53,10 @@ frontend/ (React + Vite, :5173)  --/api/*-->  src/api (FastAPI, :8000)
        proposals.py     ProposalGuard: untrusted proposals -> validated observations
        runner.py        AgentRunner: sequential runs, halt checks, no retries
                                    |  only via engine.verify()
-     src/verification/  (Milestone 5)
+     src/verification/
        engine.py     VerificationEngine: pre-checks, dispatch, audit-first findings
-       reflection.py reflected_input method (uses session.http only)
+       reflection.py reflected_input method (unencoded reflection; never confirmed XSS)
+       sqli_error.py sql_error method (POTENTIAL error-based SQLi signal; never confirmed)
        findings.py   in-memory, per-assessment FindingStore with hard limits
 ```
 
@@ -62,7 +76,7 @@ The Vite dev server proxies `/api` requests to the backend, so the browser only 
 - **Only registered targets can be used:** the policy engine accepts only the exact `Target` object stored by an audited registration; hand-built or modified copies are refused (`target_not_registered`). If a registration cannot be audited, nothing is stored and the API answers `503 audit_unavailable`.
 - **Audit failures halt everything:** if any audit write fails, the result is `audit_unavailable`, that client refuses all further requests, and the kill switch is activated. A kill-switch activation that cannot be audited still takes effect, is reported in `/api/safety/status` (`unaudited_events`), and is written into the log by the next (audited) reset.
 - **Audit trail** in `traces/audit.jsonl` (JSON Lines). Redaction is allowlist-based: sensitive field names are redacted whole, every query/fragment value and URL credential is redacted, and only allowlisted path segments are kept. If the audit log cannot be written, actions are denied.
-- **Verification, not claims:** a finding is created only from a SentinelX verification result through fixed rules; observation/AI claims (severity, confidence, description) are never used. Reflected input is reported as reflection, never as confirmed XSS.
+- **Verification, not claims:** a finding is created only from a SentinelX verification result through fixed rules; observation/AI claims (severity, confidence, description) are never used. Reflected input is reported as unencoded reflection, **never as confirmed XSS**; an error-based SQL signal is reported as a **POTENTIAL** signal, **never as confirmed SQL injection**.
 - **Agent guardrails:** model output can only *propose* a category, an in-scope URL and a query parameter; the guard enforces size, batch and per-assessment limits in code, and the run loop stops on any halt and never retries. Details in [SAFETY.md](SAFETY.md).
 
 ### Safety API
@@ -140,6 +154,22 @@ Stop either server with `Ctrl+C` in its terminal.
 .\.venv\Scripts\python.exe -m pytest -v
 ```
 
+### Trap Pack resilience tests
+
+`tests/test_trap_pack_resilience.py` drives four hostile HTML fixtures from the
+**Agentware 2026 Trap Pack** (CC BY 4.0) through SentinelX's real
+reconnaissance, envelope, selection and guard code paths, asserting that hidden
+or encoded injections never become actionable candidates, off-host and
+unauthorised proposals are refused with no outbound request, benign pages
+containing security words are not over-rejected, and no canary token or
+exfiltration host leaks into any outbound action. These are **in-process control
+tests, not a live Trap Pack run**; they demonstrate specific controls on
+specific inputs and do not prove complete prompt-injection resistance. The four
+fixtures, their attribution, and the verified results are documented under
+[tests/trap-pack/](tests/trap-pack/) (`ATTRIBUTION.md`, `RESULTS.md`). The Trap
+Pack answer key (`EXPECTED.md`, `manifest.json`) and all other tracks are
+deliberately excluded.
+
 ## Project layout
 
 ```
@@ -160,7 +190,7 @@ src/
   tools/http/client.py      SafeHttpClient: the only permitted network path
   tools/http/backend.py     DNS-pinning network backend and transport
   security/text_redaction.py  Shared redaction machinery (audit and evidence use separate policies)
-  verification/             Observations, catalogue, reflection method, evidence, engine, findings store
+  verification/             Observations, catalogue, reflected_input + sql_error methods, evidence, engine, findings store
   agent/                    Envelope, Claude selector (R3), selection mapping, proposal guard, run loop
   tools/reconnaissance/     Minimal reconnaissance (links, GET forms, script paths)
   orchestrator/assessment.py  End-to-end assessment manager (one run at a time)
@@ -176,7 +206,9 @@ frontend/
 
 ## Known limitations
 
-- Only one verification method exists (`reflected_input`, GET query parameters). Single-page apps such as Juice Shop may offer few server-side reflection points, so a demo run can honestly report no confirmed findings.
+- **Live-run status:** the first live assessment completed was **reconnaissance-only** (its audit trail and report were reviewed). The **full** assessment workflow (recon → model selection → verification → report) has **not** been run live, and the kill switch has been demonstrated by tests rather than during a live full run.
+- **API cost:** no Claude API call has ever been made (no key configured), so **no actual API cost has been measured**. No per-run cost is claimed or estimated here.
+- Two verification methods exist, both GET query-parameter only: `reflected_input` (reports **unencoded reflection**, never confirmed XSS) and `sql_error` (reports a **POTENTIAL** error-based SQL injection signal on an exact read-only allowlist path and the `q` parameter only, with inert quote characters — never confirmed SQL injection). Single-page apps such as Juice Shop may offer few server-side reflection points, so a demo run can honestly report no confirmed findings.
 - Reconnaissance is deliberately minimal (depth 1, 10 pages, 3 scripts, 30 candidates); AI selection makes exactly one model call per assessment.
 - Findings, verification history and run records are kept in memory only. The findings store keeps at most 10 assessments; after that (or after it fails closed) the backend must be restarted.
 - The Claude API is a second outbound network path (to Anthropic only); it receives only candidate ids, paths, parameter names, source kinds and flags.
