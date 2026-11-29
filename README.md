@@ -97,6 +97,16 @@ The Vite dev server proxies `/api` requests to the backend, so the browser only 
 
 Try them at <http://127.0.0.1:8000/docs>.
 
+
+Getting the project
+
+1. Open the "SentinelX GitHub repository" (https://github.com/Haneefah29/SentinelX).
+2. Click Code → Download ZIP.
+3. Extract the downloaded ZIP file.
+4. Open PowerShell in the extracted "SentinelX" project directory.
+5. Continue with the Prerequisites and Setup instructions below.
+From the project root in PowerShell:
+
 ## Prerequisites
 
 - Python 3.14 (3.12+ should also work)
@@ -105,7 +115,6 @@ Try them at <http://127.0.0.1:8000/docs>.
 
 ## Setup
 
-From the project root in PowerShell:
 
 ```powershell
 python -m venv .venv
