@@ -141,12 +141,76 @@ Open <http://127.0.0.1:5173>. The status pill in the header shows **Backend onli
 
 ### Running a demo assessment
 
-1. Start OWASP Juice Shop **bound to localhost only**, e.g. `docker run --rm -p 127.0.0.1:3000:3000 bkimminich/juice-shop`. Never scan the public Juice Shop demo site.
-2. Optional, for AI test selection: add `ANTHROPIC_API_KEY=...` to your local `.env` (never commit it). Without a key the run stops at the selection stage with `model_not_configured`.
-3. In the dashboard: register `http://127.0.0.1:3000/` (tick the authorisation box), select it, press **Start**. Watch the stages, then read the findings and evidence. **Stop** activates the kill switch; **Reset emergency stop** performs the audited reset.
-4. The findings store keeps at most 10 assessments and never evicts history. After 10 runs (or if it fails closed after an audit error), **restart the backend**.
+**1. Start OWASP Juice Shop, bound to the local machine.** Use **either** route.
 
-Stop either server with `Ctrl+C` in its terminal.
+**Route A — Docker (simplest, if installed):**
+
+```powershell
+docker run --rm -p 127.0.0.1:3000:3000 bkimminich/juice-shop
+```
+
+This publishes the container port on `127.0.0.1` only.
+
+**Route B — Local source (no Docker required):** run the official OWASP Juice
+Shop from a source checkout.
+
+- **Prerequisites:** Node.js and npm. Juice Shop's `engines` field declares
+  support for **Node 22–26** (this project and the local source were run with
+  Node 24).
+- **Obtain the source** anywhere you like, e.g.
+  `git clone https://github.com/juice-shop/juice-shop.git`, then change into that
+  directory.
+- **Install & build once:** `npm.cmd install` — its `postinstall` builds the
+  frontend and server. A prepared checkout already contains `node_modules/` and a
+  compiled `build/` directory; when **both** are present you can skip
+  `npm install` and start it directly.
+- **Start it from the Juice Shop checkout directory:**
+
+```powershell
+# run this from the Juice Shop source directory
+npm.cmd start   # runs `node build/app`; wait for "Server listening on port 3000"
+```
+
+> **Containment (important for Route B).** Run from source, Juice Shop calls
+> `server.listen(port)` with **no host**, so Node binds **all interfaces**
+> (`0.0.0.0` / `::`), not just loopback — there is no supported `HOST`/`HOSTNAME`
+> setting to change this. Contain it at the OS level: keep the Windows Firewall
+> rule **`SentinelX: block Juice Shop 3000 inbound (non-loopback)`** (Inbound,
+> Block, TCP 3000) **enabled** the whole time Juice Shop runs, so only
+> `127.0.0.1` can reach it. SentinelX always connects via
+> `http://127.0.0.1:3000/`, and loopback is exempt from the block. (Route A's
+> Docker publish already restricts to `127.0.0.1`.)
+
+Never scan the public Juice Shop demo site.
+
+**2. Choose a mode — recon-only needs no API key.** Recon-only mode makes **no**
+Anthropic API call and needs **no** key. For AI-assisted **full** mode, add
+`ANTHROPIC_API_KEY=...` to your local `.env` (never commit it); full mode **calls
+the Anthropic API and may incur separate API charges**. Without a key, a full run
+stops at the selection stage with `model_not_configured`.
+
+**3. Register and run.** The backend (<http://127.0.0.1:8000>) and dashboard
+(<http://127.0.0.1:5173>) are bound to `127.0.0.1` only. In the dashboard,
+register `http://127.0.0.1:3000/` (tick the authorisation box), select it, choose
+a mode (use **recon-only** for a no-key demo), and start it. Watch the stages,
+then read the report and evidence. **Stop** activates the kill switch; **Reset
+emergency stop** performs the audited reset.
+
+> The dashboard/safety API is **unauthenticated and intended for localhost use
+> only**. Do not expose port 8000 or 5173 beyond `127.0.0.1` (no `--host 0.0.0.0`,
+> no tunnels/port-forwarding).
+
+**4. Retrieve evidence.** Via the API —
+`GET http://127.0.0.1:8000/api/assessments/{run_id}/report` and
+`GET http://127.0.0.1:8000/api/audit?limit=100` — or from the durable audit log
+at `traces/audit.jsonl`.
+
+**5. Capacity note.** The findings store keeps at most 10 assessments and never
+evicts history. After 10 runs (or if it fails closed after an audit error),
+**restart the backend**.
+
+**Safe shutdown:** `Ctrl+C` the backend and frontend terminals, then `Ctrl+C`
+Juice Shop. The firewall rule may remain enabled.
 
 ## Tests
 
