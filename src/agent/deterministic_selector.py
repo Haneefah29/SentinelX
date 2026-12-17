@@ -64,11 +64,15 @@ from src.agent.model_client import OK, ModelCallResult
 from src.agent.proposals import MAX_PROPOSALS_PER_BATCH
 from src.security.endpoint_policy import is_allowlisted, is_sensitive
 from src.tools.reconnaissance.recon import Candidate
-from src.verification.models import Category
-from src.verification.sqli_error import REQUIRED_PARAMETER as SQL_PARAMETER
 
-# The category string a proposal must carry (Category is a StrEnum: "sql_error").
-SQL_CATEGORY = Category.SQL_ERROR.value
+# These mirror the verification layer but are kept as LOCAL string constants so
+# this agent-layer module imports no verification internals (the agent boundary
+# in tests/test_agent_boundary.py allows only {Observation, EngineOutcome,
+# FindingAction} from src.verification.models). map_selection, the ProposalGuard
+# and the sql_error verifier re-validate both values downstream, and a drift
+# test pins them to the authoritative verification values.
+SQL_CATEGORY = "sql_error"  # == verification Category.SQL_ERROR.value
+SQL_PARAMETER = "q"  # == verification sqli_error.REQUIRED_PARAMETER
 
 # A fixed, inert rationale (<= MAX_RATIONALE_LENGTH). It is metadata only: the
 # guard keeps it redacted and inert and never acts on its content.

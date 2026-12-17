@@ -154,6 +154,18 @@ def test_non_envelope_argument_is_rejected():
         asyncio.run(DeterministicTestSelector().select(None, {"not": "an envelope"}, ()))
 
 
+def test_local_constants_match_the_verification_layer():
+    """SQL_CATEGORY/SQL_PARAMETER are kept as LOCAL constants so the selector
+    imports no verification internals (agent boundary). Pin them to the
+    authoritative verification values so they can never silently drift."""
+    from src.agent.deterministic_selector import SQL_CATEGORY as CAT, SQL_PARAMETER as PARAM
+    from src.verification.models import Category
+    from src.verification.sqli_error import REQUIRED_PARAMETER
+
+    assert CAT == Category.SQL_ERROR.value
+    assert PARAM == REQUIRED_PARAMETER
+
+
 # --------------------------------------------------------------------------
 # T4 (part 2): the output still passes through the real ProposalGuard
 # --------------------------------------------------------------------------

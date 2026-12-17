@@ -109,6 +109,36 @@ def test_default_mode_is_full(api):
     assert client.get(f"/api/assessments/{run['run_id']}/report").json()["verification_performed"] is True
 
 
+def test_default_strategy_is_ai(api):
+    client, _, local_server = api
+    target_id = register(client, local_server)
+    started = client.post("/api/assessments", json={"target_id": target_id})
+    assert started.json()["strategy"] == "ai"
+
+
+def test_invalid_strategy_is_422(api):
+    client, _, local_server = api
+    target_id = register(client, local_server)
+    assert client.post("/api/assessments",
+                       json={"target_id": target_id, "strategy": "bogus"}).status_code == 422
+
+
+def test_deterministic_strategy_via_api_makes_no_model_call(api):
+    client, fake, local_server = api
+    # Link to the allowlisted endpoint so the deterministic selector has an
+    # eligible candidate; the server simulates it (no live Juice Shop).
+    local_server.site = {"/": (200, "text/html", '<a href="/rest/products/search?q=1">s</a>')}
+    local_server.sql_behavior = "clean"
+    target_id = register(client, local_server)
+    started = client.post("/api/assessments", json={"target_id": target_id, "strategy": "deterministic"})
+    assert started.status_code == 202 and started.json()["strategy"] == "deterministic"
+    run = wait_finished(client, started.json()["run_id"])
+    assert run["status"] == "completed" and run["strategy"] == "deterministic"
+    report = client.get(f"/api/assessments/{run['run_id']}/report").json()
+    assert report["verification_performed"] is True
+    assert fake.calls == []  # deterministic strategy never calls the model
+
+
 def test_unknown_target_is_404(api):
     client, _, _ = api
     response = client.post("/api/assessments", json={"target_id": "nope"})

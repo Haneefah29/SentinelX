@@ -10,6 +10,7 @@ from dataclasses import dataclass
 
 from fastapi import Request
 
+from src.agent.deterministic_selector import DeterministicTestSelector
 from src.agent.model_client import ClaudeTestSelector
 from src.agent.proposals import ProposalGuard
 from src.agent.runner import AgentRunner
@@ -41,6 +42,7 @@ class Services:
     guard: ProposalGuard
     runner: AgentRunner
     selector: ClaudeTestSelector
+    deterministic_selector: DeterministicTestSelector
     assessments: AssessmentManager
 
     def open_assessment(self, target: Target):
@@ -94,12 +96,16 @@ def build_services(
     runner = AgentRunner(engine=engine, audit=audit, kill_switch=kill_switch)
     selector = ClaudeTestSelector(audit=audit, kill_switch=kill_switch,
                                   api_key=settings.anthropic_api_key, client=model_client)
+    # The credential-free selector (strategy="deterministic"). It has no
+    # dependencies and never constructs or calls the Anthropic client.
+    deterministic_selector = DeterministicTestSelector()
     assessments = AssessmentManager(
         open_assessment=gate.open_assessment, targets=targets, engine=engine, guard=guard,
         runner=runner, selector=selector, audit=audit, kill_switch=kill_switch,
+        deterministic_selector=deterministic_selector,
     )
     return Services(settings, audit, kill_switch, limits, targets, policy, destinations, gate,
-                    engine, guard, runner, selector, assessments)
+                    engine, guard, runner, selector, deterministic_selector, assessments)
 
 
 def get_services(request: Request) -> Services:

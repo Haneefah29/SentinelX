@@ -21,12 +21,17 @@ class StartRequest(BaseModel):
     # reconnaissance and stops before any model call or verification. An
     # out-of-range value is rejected with HTTP 422 by this Literal.
     mode: Literal["full", "recon_only"] = "full"
+    # How the "selecting" stage proposes candidates. "ai" (default, unchanged)
+    # uses the Claude selector and needs an API key; "deterministic" uses the
+    # credential-free rule-based selector. An out-of-range value is rejected
+    # with HTTP 422 by this Literal.
+    strategy: Literal["ai", "deterministic"] = "ai"
 
 
 @router.post("", status_code=202)
 async def start_assessment(body: StartRequest, services: Services = Depends(get_services)):
     try:
-        return services.assessments.start(body.target_id, mode=body.mode)
+        return services.assessments.start(body.target_id, mode=body.mode, strategy=body.strategy)
     except AssessmentStartError as exc:
         status = 404 if exc.code == "target_not_found" else 409
         raise HTTPException(status_code=status, detail={"code": exc.code, "message": exc.message})

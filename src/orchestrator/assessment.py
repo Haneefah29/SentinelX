@@ -28,6 +28,7 @@ import uuid
 from collections import OrderedDict
 from datetime import datetime, timezone
 
+from src.agent.deterministic_selector import DeterministicTestSelector
 from src.agent.envelope import build_envelope
 from src.agent.model_client import ClaudeTestSelector
 from src.agent.proposals import GuardResult, ProposalGuard
@@ -55,6 +56,15 @@ MODE_RECON_ONLY = "recon_only"
 MODES = (MODE_FULL, MODE_RECON_ONLY)
 REASON_RECON_ONLY = "completed_recon_only"
 
+# Selection strategies for the "selecting" stage. "ai" uses the Claude selector
+# (the default, unchanged, requires an API key); "deterministic" uses the
+# credential-free rule-based selector (no API key, no model call). Both produce
+# a ModelCallResult and continue through the SAME map_selection + ProposalGuard
+# path; the strategy only decides WHO proposes candidate ids.
+STRATEGY_AI = "ai"
+STRATEGY_DETERMINISTIC = "deterministic"
+STRATEGIES = (STRATEGY_AI, STRATEGY_DETERMINISTIC)
+
 
 class AssessmentStartError(RuntimeError):
     def __init__(self, code: str, message: str):
@@ -74,13 +84,17 @@ def _now() -> str:
 class AssessmentManager:
     def __init__(self, *, open_assessment, targets: TargetRegistry, engine: VerificationEngine,
                  guard: ProposalGuard, runner: AgentRunner, selector: ClaudeTestSelector,
-                 audit: AuditLog, kill_switch: KillSwitch):
+                 audit: AuditLog, kill_switch: KillSwitch,
+                 deterministic_selector: DeterministicTestSelector | None = None):
         self._open_assessment = open_assessment
         self._targets = targets
         self._engine = engine
         self._guard = guard
         self._runner = runner
         self._selector = selector
+        # The credential-free selector for strategy="deterministic". Defaulted
+        # here so existing constructions keep working; it needs no dependencies.
+        self._det_selector = deterministic_selector or DeterministicTestSelector()
         self._audit = audit
         self._kill_switch = kill_switch
         self._lock = threading.Lock()
@@ -89,10 +103,12 @@ class AssessmentManager:
         self._task: asyncio.Task | None = None
 
     # ---- public ------------------------------------------------------------
-    def start(self, target_id: str, mode: str = MODE_FULL) -> dict:
+    def start(self, target_id: str, mode: str = MODE_FULL, strategy: str = STRATEGY_AI) -> dict:
         """Start a run (call from inside the running event loop)."""
         if mode not in MODES:  # defence in depth behind the route's Literal schema
             raise AssessmentStartError("invalid_mode", f"Unknown assessment mode '{mode}'.")
+        if strategy not in STRATEGIES:  # defence in depth behind the route's Literal schema
+            raise AssessmentStartError("invalid_strategy", f"Unknown selection strategy '{strategy}'.")
         target = self._targets.get(target_id) if isinstance(target_id, str) else None
         if target is None:
             raise AssessmentStartError("target_not_found", "Unknown target id.")
@@ -103,16 +119,17 @@ class AssessmentManager:
                 raise AssessmentStartError("kill_switch_active", "The kill switch is active.")
             run_id = uuid.uuid4().hex[:12]
             run = {"run_id": run_id, "target_id": target.id, "assessment_id": None, "stage": "queued",
-                   "status": RUNNING, "reason": None, "mode": mode, "started_at": _now(),
-                   "finished_at": None, "counts": {}}
+                   "status": RUNNING, "reason": None, "mode": mode, "strategy": strategy,
+                   "started_at": _now(), "finished_at": None, "counts": {}}
             self._runs[run_id] = run
             while len(self._runs) > MAX_RETAINED_RUNS:
                 old, _ = self._runs.popitem(last=False)
                 self._reports.pop(old, None)
-            # `mode` is passed as an immutable LOCAL to the task: the run dict's
-            # copy is only for snapshot/report and the task never reads it for
-            # control flow, so the mode cannot be changed after creation.
-            self._task = asyncio.get_running_loop().create_task(self._run(run, target, mode))
+            # `mode` and `strategy` are passed as immutable LOCALS to the task:
+            # the run dict's copies are only for snapshot/report and the task
+            # never reads them for control flow, so neither can be changed after
+            # creation.
+            self._task = asyncio.get_running_loop().create_task(self._run(run, target, mode, strategy))
         return dict(run)
 
     def snapshot(self, run_id: str) -> dict | None:
@@ -154,7 +171,7 @@ class AssessmentManager:
         self._record("assessment_stage", run_id=run["run_id"], assessment_id=run["assessment_id"], stage=stage)
         self._set(run, stage=stage)
 
-    async def _run(self, run: dict, target, mode: str) -> None:
+    async def _run(self, run: dict, target, mode: str, strategy: str) -> None:
         loop = asyncio.get_running_loop()
         task = asyncio.current_task()
         # verification_ran records whether the VERIFYING STAGE actually executed
@@ -167,10 +184,11 @@ class AssessmentManager:
         try:
             unregister = self._kill_switch.register_cancellable(
                 f"assessment run {run['run_id']}", lambda: loop.call_soon_threadsafe(task.cancel))
-            self._record("assessment_run_started", run_id=run["run_id"], target_id=target.id, mode=mode)
+            self._record("assessment_run_started", run_id=run["run_id"], target_id=target.id,
+                         mode=mode, strategy=strategy)
             async with self._open_assessment(target) as session:
                 self._set(run, assessment_id=session.assessment_id)
-                status, reason = await self._flow(run, session, parts, mode)
+                status, reason = await self._flow(run, session, parts, mode, strategy)
         except KillSwitchActiveError:
             status, reason = STOPPED, "kill_switch_active"
         except AssessmentError as exc:
@@ -194,7 +212,7 @@ class AssessmentManager:
                 status, reason = STOPPED, reason if reason not in (None, "unknown") else "kill_switch_active"
             self._finish(run, target, status, reason, parts)
 
-    async def _flow(self, run: dict, session, parts: dict, mode: str) -> tuple[str, str | None]:
+    async def _flow(self, run: dict, session, parts: dict, mode: str, strategy: str) -> tuple[str, str | None]:
         self._stage(run, "recon")
         recon = parts["recon"] = await run_recon(session)
         self._set(run, counts={**run["counts"], "candidates": len(recon.candidates),
@@ -214,7 +232,16 @@ class AssessmentManager:
         if not recon.candidates:
             return COMPLETED, "no_candidates"
         envelope = build_envelope(recon.candidates, CATEGORIES)
-        model = parts["model_outcome"] = await self._selector.select(session, envelope)
+        # The strategy only decides WHO proposes candidate ids. The deterministic
+        # selector gets the recon candidates (it inspects their eligibility and
+        # parameters) and makes no model/API call; the AI selector keeps its
+        # unchanged two-argument contract. Either way the result is a
+        # ModelCallResult that continues through the identical path below.
+        if strategy == STRATEGY_DETERMINISTIC:
+            model = parts["model_outcome"] = await self._det_selector.select(
+                session, envelope, recon.candidates)
+        else:
+            model = parts["model_outcome"] = await self._selector.select(session, envelope)
         self._set(run, counts={**run["counts"], "model_calls": model.calls_used})
         if model.outcome == "audit_unavailable":
             return FAILED, "audit_unavailable"

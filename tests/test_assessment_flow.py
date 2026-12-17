@@ -92,9 +92,9 @@ def build(tmp_path, local_server):
     return factory
 
 
-def run_once(services, target, during=None, mode="full"):
+def run_once(services, target, during=None, mode="full", strategy="ai"):
     async def go():
-        run = services.assessments.start(target.id, mode=mode)
+        run = services.assessments.start(target.id, mode=mode, strategy=strategy)
         if during:
             await during(services)
         await services.assessments.wait(timeout=20)
@@ -395,7 +395,7 @@ def test_recon_only_mode_is_immutable_and_flow_uses_the_local():
         if isinstance(node, ast.Call) and getattr(node.func, "attr", None) == "_set":
             assert not any(k.arg == "mode" for k in node.keywords), "mode is mutated via _set"
     assert "if mode == MODE_RECON_ONLY:" in source      # the branch uses the LOCAL, not run["mode"]
-    assert "self._run(run, target, mode)" in source      # authoritative mode passed to the task
+    assert "self._run(run, target, mode, strategy)" in source  # authoritative mode/strategy to the task
 
 
 def test_start_rejects_unknown_mode(build):
@@ -426,3 +426,115 @@ def test_full_mode_verification_performed_but_no_findings(build, local_server):
     run, report = run_once(services, target)  # full; model proposes nothing
     assert report["verification_performed"] is True  # the stage ran...
     assert report["summary"]["verifications"] == 0 and report["findings"] == []  # ...with no findings
+
+
+# ============================================= deterministic strategy (M1-b, credential-free)
+
+# A start page linking to the ONLY allowlisted endpoint, with the supported
+# `q` parameter, so recon surfaces an eligible candidate the deterministic
+# selector can propose. (The local test server simulates /rest/products/search;
+# nothing reaches a live Juice Shop.)
+SEARCH_INDEX = '<html><body><a href="/rest/products/search?q=test">search</a></body></html>'
+
+
+def test_deterministic_strategy_is_credential_free_and_verifies(build, local_server):
+    """strategy=deterministic with NO api key and NO client progresses past
+    selecting, reaches verifying and finishes -- never model_not_configured.
+    No model call is made and no Anthropic client is constructed (autouse
+    guard). An sql_error signal is reported as POTENTIAL, never confirmed."""
+    services, target = build(model_client=None, api_key=None)
+    local_server.site = {"/": (200, HTML, SEARCH_INDEX)}
+    local_server.sql_behavior = "signal"
+    run, report = run_once(services, target, strategy="deterministic")
+
+    assert (run["status"], run["reason"]) == ("completed", None)
+    assert run["strategy"] == "deterministic"
+    assert report["verification_performed"] is True
+    assert report["summary"]["verifications"] == 1
+    assert report["summary"]["potential"] == 1 and report["summary"]["confirmed"] == 0
+    # no model call happened; no client was constructed or invoked
+    assert run["counts"].get("model_calls", 0) == 0
+    assert events(services, "model_call_started") == [] and events(services, "model_call_refused") == []
+    # the verification actually hit the allowlisted endpoint, on loopback only
+    assert any(p.startswith("/rest/products/search") for p in local_server.paths())
+
+
+def test_deterministic_empty_selection_is_honest(build, local_server):
+    """A non-allowlisted candidate yields ZERO deterministic proposals: the run
+    still progresses past selecting and completes with no verifications and no
+    findings (honest empty), not model_not_configured."""
+    services, target = build(model_client=None, api_key=None)
+    local_server.site = {"/": (200, HTML, '<a href="/reflect?q=x">x</a>')}  # /reflect not allowlisted
+    run, report = run_once(services, target, strategy="deterministic")
+
+    assert (run["status"], run["reason"]) == ("completed", None)
+    assert report["verification_performed"] is True  # the verifying stage ran...
+    assert report["summary"]["verifications"] == 0 and report["findings"] == []  # ...with nothing to verify
+    assert run["counts"].get("model_calls", 0) == 0
+    assert events(services, "model_call_started") == []
+
+
+def test_ai_gets_two_args_deterministic_gets_three_with_recon_candidates(build, local_server, monkeypatch):
+    """Regression: the AI selector is called with exactly (session, envelope);
+    the deterministic selector with (session, envelope, candidates) where the
+    third argument is the ACTUAL recon candidates."""
+    from src.agent.model_client import OK, ModelCallResult
+
+    services, target = build(model_client=FakeClaude(), api_key="sk-fake")
+    local_server.site = {"/": (200, HTML, SEARCH_INDEX)}
+
+    ai_calls, det_calls = [], []
+
+    async def ai_spy(*args, **kwargs):
+        ai_calls.append((args, kwargs))
+        return ModelCallResult(OK, '{"proposals": []}', calls_used=1)
+
+    real_det = services.deterministic_selector.select
+
+    async def det_spy(*args, **kwargs):
+        det_calls.append((args, kwargs))
+        return await real_det(*args, **kwargs)
+
+    monkeypatch.setattr(services.selector, "select", ai_spy)
+    monkeypatch.setattr(services.deterministic_selector, "select", det_spy)
+
+    run_once(services, target, strategy="ai")
+    run_once(services, target, strategy="deterministic")
+
+    assert ai_calls and all(len(a) == 2 and not k for a, k in ai_calls)    # (session, envelope)
+    assert det_calls and all(len(a) == 3 and not k for a, k in det_calls)  # (session, envelope, candidates)
+    (_, _, candidates), _ = det_calls[0]
+    assert candidates and all(type(c).__name__ == "Candidate" for c in candidates)
+
+
+def test_start_defaults_to_ai_strategy(build):
+    """Backward compatibility: start() with no strategy defaults to 'ai'."""
+    services, target = build(model_client=FakeClaude())
+
+    async def go():
+        run = services.assessments.start(target.id)  # no strategy argument
+        await services.assessments.wait(timeout=20)
+        return run
+
+    assert asyncio.run(go())["strategy"] == "ai"
+
+
+def test_start_rejects_unknown_strategy(build):
+    services, target = build(model_client=FakeClaude())
+    with pytest.raises(AssessmentStartError) as info:
+        services.assessments.start(target.id, strategy="bogus")  # defence in depth behind the route schema
+    assert info.value.code == "invalid_strategy"
+
+
+def test_deterministic_run_is_blocked_by_the_kill_switch(build):
+    """Existing safety control still effective under the deterministic strategy:
+    an active kill switch refuses the run before anything starts."""
+    services, target = build(model_client=None, api_key=None)
+
+    async def go():
+        services.kill_switch.activate("operator stop")
+        with pytest.raises(AssessmentStartError) as info:
+            services.assessments.start(target.id, strategy="deterministic")
+        return info.value.code
+
+    assert asyncio.run(go()) == "kill_switch_active"
