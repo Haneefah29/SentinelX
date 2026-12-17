@@ -48,11 +48,25 @@ BUDGET_RESERVE = 10  # requests always left for verification
 SOURCES = ("link", "form", "script")
 _HTML_TYPES = ("text/html", "application/xhtml+xml")
 _PARAMETER_NAME = re.compile(r"^[A-Za-z0-9_.\-\[\]]{1,64}$")  # same rule as observations.py
-# A quoted "/rest/..." or "/api/..." path WITH a query string. The leading
-# slash is optional: single-page-app bundles often reference API paths
-# relatively ("rest/products/search?q="), which are root-relative in practice.
+# A quoted (or template-literal-interpolated) "/rest/..." or "/api/..." path
+# WITH a query string. The leading slash is optional: single-page-app bundles
+# often reference API paths relatively ("rest/products/search?q="), which are
+# root-relative in practice.
+#
+# Boundaries also accept ECMAScript template-literal interpolation, because SPA
+# bundles build these URLs as `${host}/rest/products/search?q=${term}`:
+#   * the OPENING boundary may be a quote/backtick OR a "}" that closes a
+#     "${...}" interpolation immediately before the path;
+#   * the CLOSING boundary may be a quote/backtick OR a "$" that opens the next
+#     "${...}" interpolation immediately after the literal query text.
+# Only the LITERAL text between "?" and that boundary is captured, so an
+# interpolated value (the "${term}") is never part of the parameter list; a
+# trailing "q=" (empty literal value, 2 characters) is matched by the {1,150}
+# quantifier as-is. The "rest|api" prefix and the path/query character classes
+# are unchanged, so nothing beyond this interpolation form is newly matched;
+# every extracted path is still scope-resolved and re-classified downstream.
 _SCRIPT_PATH = re.compile(
-    r"""["'`](/?(?:rest|api)/[A-Za-z0-9_\-./]{1,150}\?[A-Za-z0-9_\-.=&\[\]]{1,150})["'`]"""
+    r"""["'`}](/?(?:rest|api)/[A-Za-z0-9_\-./]{1,150}\?[A-Za-z0-9_\-.=&\[\]]{1,150})["'`$]"""
 )
 _CHARSET = re.compile(r"charset\s*=\s*\"?([A-Za-z0-9._\-]+)", re.IGNORECASE)
 # session.http results after which nothing more can be sent

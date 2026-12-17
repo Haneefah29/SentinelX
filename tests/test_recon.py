@@ -189,6 +189,61 @@ def test_sensitive_relative_script_paths_are_still_refused(env, local_server):
     assert result.skipped["state_changing"] == 2
 
 
+# ---- template-literal interpolation form (M1-c P1) ----------------------------
+# SPA bundles build API URLs as `${host}/rest/products/search?q=${term}`: the
+# path is bordered by "}" (end of ${host}) and "$" (start of ${term}), neither
+# of which is a quote. These are the EXACT forms observed in the local Juice
+# Shop main.js bundle.
+
+
+def test_template_literal_interpolated_search_is_discovered_and_eligible(env, local_server):
+    """Positive: `${host}/rest/products/search?q=${term}` yields an eligible
+    candidate with parameter 'q' (the interpolated value is not captured)."""
+    services, target, _ = env
+    site(local_server, **{"/": (200, HTML, SCRIPT_ONLY), "/app.js": (200, JS,
+        'const u=`${this.hostServer}/rest/products/search?q=${term}`;')})
+    result, _ = recon(services, target)
+    assert by_path(result) == {("/rest/products/search", ("q",), "script")}
+    assert _eligible(result)["/rest/products/search"] is True
+
+
+def test_quoted_script_literals_still_match_after_interpolation_support(env, local_server):
+    """Regression: plain quoted/backtick endpoint literals are unaffected."""
+    services, target, _ = env
+    site(local_server, **{"/": (200, HTML, SCRIPT_ONLY), "/app.js": (200, JS,
+        'a="/rest/products/search?q=1";b=\'/rest/track?id=2\';c=`/api/Quantitys?id=3`;')})
+    result, _ = recon(services, target)
+    assert by_path(result) == {
+        ("/rest/products/search", ("q",), "script"),
+        ("/rest/track", ("id",), "script"),
+        ("/api/Quantitys", ("id",), "script"),
+    }
+    assert _eligible(result)["/rest/products/search"] is True
+
+
+def test_interpolated_sensitive_endpoint_is_still_refused(env, local_server):
+    """Safety: a sensitive endpoint in the interpolation form is matched by the
+    regex but still refused by the (unchanged) sensitivity gate -> never a
+    candidate. Only the allowlisted search endpoint survives."""
+    services, target, _ = env
+    site(local_server, **{"/": (200, HTML, SCRIPT_ONLY), "/app.js": (200, JS,
+        'a=`${h}/rest/user/security-question?email=${e}`;'
+        'b=`${h}/rest/products/search?q=${t}`;')})
+    result, _ = recon(services, target)
+    assert {c.path for c in result.candidates} == {"/rest/products/search"}
+    assert result.skipped["state_changing"] == 1
+
+
+def test_interpolation_boundaries_do_not_capture_non_rest_api_paths(env, local_server):
+    """Negative: the "}" / "$" boundaries do not widen matching beyond the
+    "rest|api" prefix -- an interpolated non-API path is not captured."""
+    services, target, _ = env
+    site(local_server, **{"/": (200, HTML, SCRIPT_ONLY), "/app.js": (200, JS,
+        'const u=`${this.host}/assets/data/items?q=${term}`;')})
+    result, _ = recon(services, target)
+    assert result.candidates == ()
+
+
 def test_broadening_sends_no_extra_requests(make_env, local_server):
     """Relative-path discovery reads already-fetched script bytes only."""
     services, target = make_env(spy=SpyBackend())
